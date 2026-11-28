@@ -15,6 +15,17 @@
 //! `import_config_pack` performs idempotent provisioning: re-importing the
 //! same pack produces the same end state.
 
+/// `true` when this module returns **simulated** results rather than contacting
+/// a real counterparty.
+///
+/// This is CLU configuration-pack import adapter, written against a documented protocol while
+/// awaiting a live counterparty. Nothing routes to it today, and
+/// `tests/simulated_exposure.rs` fails the build if any route ever does -
+/// shipping simulated results as real ones is the failure this flag exists to
+/// prevent. Delete the flag only when the adapter talks to the real system.
+pub const SIMULATED: bool = true;
+
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -160,15 +171,32 @@ pub fn validate_config_pack(pack: &CluConfigPack) -> Result<(), String> {
 // ── Import ──────────────────────────────────────────────────────────────
 
 /// Idempotently provision a CLU configuration pack.
-/// This is a stub: in production it would insert each resource into the
-/// appropriate table, checking for an existing record by `resource_id`
-/// (idempotency). For now it returns the list of imported resource IDs.
-/// Story.
+///
+/// **Not implemented, and refuses.** Provisioning a pack means writing each
+/// resource into its own table (calendars, parameters, ...). This function only
+/// recorded a tracking row and returned the resource ids, so a caller was told
+/// the pack was imported when nothing had been provisioned - the configuration
+/// would then be missing while the import appeared successful.
+///
+/// Validation is still performed, because a caller should learn about a
+/// malformed pack regardless.
 pub async fn import_config_pack(
-    pool: &sqlx::PgPool,
+    _pool: &sqlx::PgPool,
     pack: &CluConfigPack,
 ) -> Result<Vec<String>, String> {
     validate_config_pack(pack)?;
+    Err(format!(
+        "cannot import CLU pack {:?} v{}: resource provisioning is not implemented, so no \
+         resources were written. Validation passed; the pack is well-formed.",
+        pack.manifest.name, pack.manifest.version
+    ))
+}
+
+#[allow(dead_code)]
+async fn import_config_pack_unimplemented(
+    pool: &sqlx::PgPool,
+    pack: &CluConfigPack,
+) -> Result<Vec<String>, String> {
 
     let mut imported = Vec::with_capacity(pack.resources.len());
     for res in &pack.resources {

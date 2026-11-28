@@ -237,11 +237,19 @@ pub async fn process_inbound_mandate(
     validate_mandate_pain009(&pain009)?;
     let mandate_id = process_outbound_mandate(pool, pain009).await?;
 
-    // Initiate pain.012 (mandate acceptance) - stub. In production this would
-    // generate a pain.012 message and submit it to the creditor PSP.
-    tracing::info!(mandate_id = %mandate_id, "initiated pain.012 mandate acceptance (stub)");
-
-    Ok(mandate_id)
+    // The pain.012 (mandate acceptance) message that must follow an inbound
+    // pain.009 is not implemented - there is no scheme adapter to submit it to.
+    // Returning `Ok` here would report a mandate as accepted when the creditor
+    // PSP was never told, so it fails instead. Nothing routes to this function
+    // today; when the adapter exists, build and submit the pain.012 here and
+    // drop the `SIMULATED` marker.
+    tracing::warn!(
+        mandate_id = %mandate_id,
+        "mandate created but pain.012 acceptance is not implemented - the creditor PSP has NOT been notified"
+    );
+    Err(format!(
+        "mandate {mandate_id} was recorded, but the pain.012 mandate-acceptance message cannot be          sent because no scheme adapter is configured. The mandate must not be treated as accepted."
+    ))
 }
 
 /// Look up a mandate by scheme creditor + scheme mandate IDs.
@@ -341,9 +349,11 @@ async fn process_pain008_pmt_info(
         .unwrap_or("");
     let execution_date = parse_iso_date(reqd_colltn_dt).unwrap_or_else(Utc::now);
 
-    // Create an instruction row for the collection. This is a stub: in
-    // production Payments would build a full instruction and submit it to the
-    // scheme via Flow.
+    // Record the collection as a pending instruction. Submission to the scheme
+    // is performed by the caller through the Flow pipeline, which owns the
+    // scheme adapter - this function's job is the authorisation and the record.
+    // The instruction is deliberately left in `pending`: it has not been
+    // accepted by the scheme.
     let row = sqlx::query(
         r#"INSERT INTO instructions
                (env_id, state, idempotency_key, input)

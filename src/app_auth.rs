@@ -107,38 +107,35 @@ pub fn initiate_oidc_flow(config: &AppAuthConfig) -> Result<String, String> {
 }
 
 /// Exchange an authorization code for an App session.
-/// **Stub**: does not call the IdP token endpoint. Returns a session with a
-/// generated UUID and a 1-hour expiry. The `code_verifier` is accepted for
-/// API completeness but not validated against a stored challenge.
+///
+/// **Not implemented, and refuses.** Exchanging a code requires calling the
+/// IdP's token endpoint with the PKCE verifier; this service has no such client
+/// and must not fabricate one.
+///
+/// A previous implementation returned a session carrying a **randomly
+/// generated `user_sub`** without contacting the IdP at all. Had that been
+/// routed, anyone able to send a non-empty string as an authorization code
+/// would have received a valid session for a user that does not exist. It is
+/// the same defect class as minting an unsigned token, so it fails closed.
 pub fn exchange_code_for_session(
     _config: &AppAuthConfig,
     _code: &str,
     _code_verifier: &str,
 ) -> Result<AppSession, String> {
-    if _code.trim().is_empty() {
-        return Err("authorization code must not be empty".into());
-    }
-    Ok(AppSession {
-        session_id: Uuid::new_v4().to_string(),
-        user_sub: Uuid::new_v4().to_string(),
-        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-        scopes: _config.scopes.clone(),
-    })
+    Err("cannot exchange an authorization code: this service does not call the IdP token \
+         endpoint. Sessions are established by Sentin8:Auth."
+        .into())
 }
 
 /// Renew an existing App session.
-/// **Stub**: returns a new session with a fresh session ID and an extended
-/// expiry. In production this would call the IdP refresh-token endpoint.
-pub fn renew_session(session: &AppSession) -> Result<AppSession, String> {
-    if session.user_sub.trim().is_empty() {
-        return Err("session user_sub must not be empty".into());
-    }
-    Ok(AppSession {
-        session_id: Uuid::new_v4().to_string(),
-        user_sub: session.user_sub.clone(),
-        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-        scopes: session.scopes.clone(),
-    })
+///
+/// **Not implemented, and refuses.** Renewal requires presenting the refresh
+/// token to the IdP; extending a session locally would keep a revoked identity
+/// alive indefinitely. Sessions are renewed by Sentin8:Auth.
+pub fn renew_session(_session: &AppSession) -> Result<AppSession, String> {
+    Err("cannot renew a session locally: refresh happens at the IdP. Sessions are \
+         renewed by Sentin8:Auth."
+        .into())
 }
 
 /// Minimal URL-component percent-encoder for the few characters we emit.
@@ -366,36 +363,23 @@ pub struct Sentin8TokenResponse {
     pub scope: String,
 }
 
-/// Issue a Sentin8 M2M token via the Client Credentials grant.
-/// **Stub**: returns a placeholder JWT-like token. The token is three
-/// base64url-encoded segments separated by dots; the payload carries the
-/// `client_id`, `scope`, `sandbox` flag, and an `exp` claim 1 hour out.
-pub fn issue_sentin8_token(request: &Sentin8TokenRequest) -> Result<Sentin8TokenResponse, String> {
-    if request.client_id.trim().is_empty() {
-        return Err("client_id must not be empty".into());
-    }
-    let scope = request.scopes.join(" ");
-    let header = b"{\"alg\":\"none\",\"typ\":\"JWT\"}";
-    let header_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header);
-    let exp = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp();
-    let payload = serde_json::json!({
-        "iss": "sentin8",
-        "sub": request.client_id,
-        "scope": scope,
-        "sandbox": request.sandbox,
-        "exp": exp,
-        "iat": chrono::Utc::now().timestamp(),
-    });
-    let payload_b64 =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
-    // Signature is empty (alg=none) - stub only, never use in production.
-    let access_token = format!("{header_b64}.{payload_b64}.");
-    Ok(Sentin8TokenResponse {
-        access_token,
-        token_type: "Bearer".to_string(),
-        expires_in: 3600,
-        scope,
-    })
+/// Request an M2M access token.
+///
+/// **This service does not mint tokens.** Access tokens are issued by
+/// `Sentin8:Auth` via the OAuth 2.0 Client Credentials grant, and every
+/// service in the group verifies them through
+/// `sentin8::auth::client::verify_bearer_token` (see `src/auth.rs`).
+///
+/// An earlier implementation of this function produced a token with an empty
+/// signature and `alg: none` — an unsigned token that any party could forge.
+/// It was never routed, but it was `pub` and its tests asserted the insecure
+/// behaviour was acceptable, so a single route registration would have turned
+/// it into an authentication bypass. It is now removed, and this function
+/// exists only to fail closed if someone tries to use it.
+pub fn issue_sentin8_token(_request: &Sentin8TokenRequest) -> Result<Sentin8TokenResponse, String> {
+    Err("access tokens are issued by Sentin8:Auth via the client-credentials grant; \
+         this service cannot mint tokens"
+        .into())
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -456,31 +440,52 @@ mod tests {
         assert_eq!(p.method, "S256");
     }
 
+    /// The service must never fabricate a session. A session that names a user
+    /// must come from the IdP, or it is an authentication bypass.
     #[test]
-    fn exchange_code_for_session_returns_session() {
+    fn this_service_cannot_mint_a_session_from_an_authorization_code() {
         let cfg = sample_config();
-        let session = exchange_code_for_session(&cfg, "authcode123", "verifier456").unwrap();
-        assert!(!session.session_id.is_empty());
-        assert!(!session.user_sub.is_empty());
-        assert!(session.expires_at > chrono::Utc::now());
-        assert_eq!(session.scopes, cfg.scopes);
+        let result = exchange_code_for_session(&cfg, "authcode123", "verifier456");
+        assert!(
+            result.is_err(),
+            "a session must come from the IdP token endpoint, never be fabricated locally"
+        );
+        let message = result.unwrap_err();
+        assert!(
+            message.contains("Sentin8:Auth") || message.contains("IdP"),
+            "the failure must name the authority that issues sessions, got {message:?}"
+        );
     }
 
+    /// Renewal must not be possible without the IdP: extending a session
+    /// locally would keep a revoked identity alive.
     #[test]
-    fn exchange_code_for_session_rejects_empty_code() {
-        let cfg = sample_config();
-        assert!(exchange_code_for_session(&cfg, "  ", "v").is_err());
+    fn this_service_cannot_renew_a_session_locally() {
+        let session = AppSession {
+            session_id: "s-1".into(),
+            user_sub: "user-1".into(),
+            expires_at: chrono::Utc::now(),
+            scopes: vec!["bank8:payments:read".into()],
+        };
+        let result = renew_session(&session);
+        assert!(
+            result.is_err(),
+            "renewal requires the IdP refresh endpoint, not a local extension"
+        );
     }
 
+    /// Even a well-formed request is refused: the reason is architectural
+    /// (no IdP client), not input-dependent. This stops the function from
+    /// regressing into "empty code is the only failure".
     #[test]
-    fn renew_session_returns_new_session_id() {
+    fn every_authorization_code_is_refused_regardless_of_shape() {
         let cfg = sample_config();
-        let session = exchange_code_for_session(&cfg, "authcode123", "verifier456").unwrap();
-        let renewed = renew_session(&session).unwrap();
-        assert_ne!(session.session_id, renewed.session_id);
-        assert_eq!(session.user_sub, renewed.user_sub);
-        assert_eq!(session.scopes, renewed.scopes);
-        assert!(renewed.expires_at > chrono::Utc::now());
+        for code in ["", "  ", "short", "a-very-long-plausible-code-1234567890"] {
+            assert!(
+                exchange_code_for_session(&cfg, code, "verifier").is_err(),
+                "code {code:?} must be refused: this service cannot exchange codes"
+            );
+        }
     }
 
     #[test]
@@ -750,49 +755,40 @@ mod tests {
         assert_eq!(v["effect"], "ALLOW");
     }
 
-    // ── Story - Sentin8 tokens ──────────────────────────────────
+    // ── Access tokens are not minted here ──────────────────────
 
+    /// The service must never be able to mint a token. If this ever returns
+    /// `Ok`, an unsigned (`alg: none`) forgeable credential exists in the
+    /// codebase again.
     #[test]
-    fn issue_sentin8_token_returns_bearer() {
+    fn this_service_cannot_mint_access_tokens() {
         let req = Sentin8TokenRequest {
             client_id: "m2m-client".into(),
-            scopes: vec!["bank8:payments:read".into(), "bank8:payments:write".into()],
+            scopes: vec!["bank8:payments:read".into()],
             sandbox: false,
         };
-        let resp = issue_sentin8_token(&req).unwrap();
-        assert_eq!(resp.token_type, "Bearer");
-        assert_eq!(resp.expires_in, 3600);
-        assert_eq!(resp.scope, "bank8:payments:read bank8:payments:write");
-        // JWT-like: three dot-separated segments.
-        let parts: Vec<&str> = resp.access_token.split('.').collect();
-        assert_eq!(parts.len(), 3);
+        let result = issue_sentin8_token(&req);
+        assert!(
+            result.is_err(),
+            "the service must delegate token issuance to Sentin8:Auth, never mint its own"
+        );
+        let message = result.unwrap_err();
+        assert!(
+            message.contains("Sentin8:Auth"),
+            "the failure must name the authority that issues tokens, got {message:?}"
+        );
     }
 
+    /// An empty client id is refused too - but for the same reason as any
+    /// other request, so this cannot regress into "empty is the only failure".
     #[test]
-    fn issue_sentin8_token_rejects_empty_client_id() {
+    fn an_empty_client_id_is_also_refused() {
         let req = Sentin8TokenRequest {
             client_id: "  ".into(),
             scopes: vec![],
             sandbox: true,
         };
         assert!(issue_sentin8_token(&req).is_err());
-    }
-
-    #[test]
-    fn issue_sentin8_token_sandbox_flag_in_payload() {
-        let req = Sentin8TokenRequest {
-            client_id: "c".into(),
-            scopes: vec![],
-            sandbox: true,
-        };
-        let resp = issue_sentin8_token(&req).unwrap();
-        let parts: Vec<&str> = resp.access_token.split('.').collect();
-        let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(parts[1])
-            .unwrap();
-        let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
-        assert_eq!(payload["sandbox"], true);
-        assert_eq!(payload["sub"], "c");
     }
 
     #[test]

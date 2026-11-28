@@ -296,18 +296,21 @@ pub fn consumer_group_name(tenant_id: &str, group: &str) -> String {
     format!("{tenant_id}.{group}")
 }
 
-/// Validate a Bus JWT token (stub).
-/// Story . In production this would verify the token signature
-/// against the Bus OAuth 2.0 JWKS and check the required scopes.
-pub fn validate_sentin8_bus_jwt(token: &str) -> Result<(), String> {
-    if token.trim().is_empty() {
-        return Err("missing Bus JWT".into());
-    }
-    if !token.contains('.') {
-        return Err("invalid JWT format".into());
-    }
-    // Stub: in production, verify signature + claims against Bus JWKS.
-    Ok(())
+/// Validate a Bus consumer's JWT.
+///
+/// **This service does not validate Bus JWTs locally.** A consumer
+/// authenticates to `Sentin8:Bus` through the platform auth client
+/// (`sentin8::auth::client::verify_bearer_token`, see `src/auth.rs`), which
+/// verifies the signature against the issuer's JWKS.
+///
+/// A previous implementation accepted any string containing a `.` as a valid
+/// token - it never verified a signature at all. That is an authentication
+/// bypass for anyone who can reach a route using it, so it is removed rather
+/// than left as a trap. Callers must use the platform verifier.
+pub fn validate_sentin8_bus_jwt(_token: &str) -> Result<(), String> {
+    Err("Bus JWTs must be verified by Sentin8:Auth (sentin8::auth::client::verify_bearer_token); \
+         this service does not validate tokens locally"
+        .into())
 }
 
 #[cfg(test)]
@@ -414,21 +417,30 @@ mod tests {
         assert!(compute_update_mask(&Some(json!({})), &None).is_empty());
     }
 
+    /// The service must never accept a token it did not verify. A
+    /// well-formed, dotted, correctly-shaped token is exactly the input an
+    /// attacker controls, so it must still be refused.
     #[test]
-    fn validate_sentin8_bus_jwt_rejects_empty_token() {
-        assert!(validate_sentin8_bus_jwt("").is_err());
-        assert!(validate_sentin8_bus_jwt("   ").is_err());
+    fn a_well_formed_token_is_still_refused_locally() {
+        let result = validate_sentin8_bus_jwt("header.payload.signature");
+        assert!(
+            result.is_err(),
+            "an unverified dotted token must never be accepted"
+        );
+        assert!(
+            result.unwrap_err().contains("Sentin8:Auth"),
+            "the failure must name the platform verifier"
+        );
     }
 
     #[test]
-    fn validate_sentin8_bus_jwt_rejects_non_jwt_string() {
-        assert!(validate_sentin8_bus_jwt("not-a-jwt").is_err());
-    }
-
-    #[test]
-    fn validate_sentin8_bus_jwt_accepts_dotted_token_stub() {
-        // Stub only checks for presence of dots.
-        assert!(validate_sentin8_bus_jwt("header.payload.signature").is_ok());
+    fn every_token_shape_is_refused_because_validation_is_not_local() {
+        for token in ["", "   ", "not-a-jwt", "header.payload.signature", "a.b.c.d"] {
+            assert!(
+                validate_sentin8_bus_jwt(token).is_err(),
+                "token {token:?} must be refused: this service does not verify JWTs"
+            );
+        }
     }
 
     #[test]

@@ -151,6 +151,10 @@ pub struct PaymentsConfig {
     /// proxy (workload `bank8-payments-ledger`; CERTFREE-8V - no static
     /// token).
     pub ledger_http: Option<reqwest::Client>,
+    /// CAP-9: transport for forwarding movements to an externally-operated
+    /// core. `None` means the transport was not provisioned, and forwarding
+    /// fails closed rather than booking locally.
+    pub core_forward_http: Option<reqwest::Client>,
     pub stream_family: String,
     /// Story - Stat config for Payments telemetry.
     pub sentin8_stat_url: String,
@@ -204,6 +208,7 @@ impl PaymentsConfig {
             ledger_url: env::var("BANK8_LEDGER_URL")
                 .unwrap_or_else(|_| format!("https://{}", cfg.platform_domain("bank8:ledger"))),
             ledger_http: None,
+            core_forward_http: None,
             stream_family: env::var("BANK8_PAYMENTS_STREAM_FAMILY")
                 .unwrap_or_else(|_| crate::event_streaming::STREAM_FAMILY.into()),
             sentin8_stat_url: env::var("SENTIN8_STAT_URL")
@@ -241,4 +246,18 @@ impl std::fmt::Debug for PaymentsConfig {
             .field("ledger_http", &self.ledger_http.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// The card PAN encryption key, resolved from the platform secret store.
+///
+/// A PAN is never protected with a compiled-in constant: the key must be
+/// supplied by the environment (a `sentin8-secrets://` reference resolved at
+/// boot, or the raw base64 data key in development). `None` means no key is
+/// configured, and the card store then **fails closed** rather than
+/// persisting an unprotected PAN.
+pub fn card_pan_key() -> Option<Vec<u8>> {
+    std::env::var("BANK8_PAYMENTS_CARD_PAN_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+        .map(|k| k.into_bytes())
 }

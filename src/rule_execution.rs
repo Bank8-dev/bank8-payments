@@ -10,6 +10,17 @@
 //! - `account_link_selection` - returns true/false for account link selection
 //! See `services/payments/DESIGN.md` §4.8 (Rule Functions).
 
+/// `true` when this module returns **simulated** results rather than contacting
+/// a real counterparty.
+///
+/// This is RULE-engine execution adapter, written against a documented protocol while
+/// awaiting a live counterparty. Nothing routes to it today, and
+/// `tests/simulated_exposure.rs` fails the build if any route ever does -
+/// shipping simulated results as real ones is the failure this flag exists to
+/// prevent. Delete the flag only when the adapter talks to the real system.
+pub const SIMULATED: bool = true;
+
+
 use sentin8_func_sdk::client::{CallbackConfig, ExecuteRequest, FuncClient};
 
 /// Execute a rule function on Func Server over the certificate-presenting

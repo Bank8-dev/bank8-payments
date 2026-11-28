@@ -7,7 +7,7 @@
       "name": "MIT OR Apache-2.0",
       "identifier": "MIT OR Apache-2.0"
     },
-    "version": "0.1.0"
+    "version": "1.0.0"
   },
   "paths": {
     "/v1/3ds-records": {
@@ -3389,6 +3389,82 @@
         "security": [
           {
             "bank8:payments:cores:write": []
+          }
+        ]
+      }
+    },
+    "/v1/cores/forward": {
+      "post": {
+        "tags": [
+          "payments"
+        ],
+        "summary": "`POST /v1/cores/forward` - execute a movement on the core that owns it.",
+        "description": "This is the other half of `GET /v1/cores/routing`: routing says *where*, this\ndoes it. When the built-in ledger is authoritative the response is `local`\nand the caller should post through the normal posting endpoint - forwarding\nnever books locally, because the whole point of an external core is that\n*it* holds the book.\n\nFailure policy, which is the part that matters:\n\n* a **rejection** from the core is final and is never retried - retrying a\n  refusal is how a duplicate posting happens;\n* a **transport** failure is retried, and if it still fails the movement is\n  reported `unreachable` with `needs_reconciliation` set, because it may or\n  may not have landed;\n* a core **configured but unreachable** fails closed rather than silently\n  booking against a book the bank believes it replaced.",
+        "operationId": "forward_posting",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForwardPostingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Forwarding outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardPostingResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The instruction is structurally invalid"
+          },
+          "403": {
+            "description": "Missing bank8:payments:cores:write scope"
+          },
+          "409": {
+            "description": "A core is configured but has no reachable endpoint"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:cores:write": []
+          }
+        ]
+      }
+    },
+    "/v1/cores/routing": {
+      "get": {
+        "tags": [
+          "payments"
+        ],
+        "summary": "`GET /v1/cores/routing` - which core executes a movement.",
+        "description": "This is the interop decision point: a bank running an externally-operated\ncore maps it here once, and the payments pipeline asks this endpoint\ninstead of hard-coding a destination. When no core has an active version\nwith a postings integration, the answer is `bank8-ledger` - the built-in\nledger is authoritative, which is the default for a greenfield install.\n\nThe read is deliberately cheap and side-effect free so it can be called on\nthe money path's decision step.",
+        "operationId": "core_routing",
+        "responses": {
+          "200": {
+            "description": "Routing decision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreRoutingDecision"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:payments:cores:read scope"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:cores:read": []
           }
         ]
       }
@@ -8223,7 +8299,7 @@
       },
       "AdminOverviewStats": {
         "type": "object",
-        "description": "Admin overview counters (OAPEC-9 typed body).",
+        "description": "Admin overview counters (typed body).",
         "required": [
           "instructions_total",
           "payments_total"
@@ -8243,7 +8319,7 @@
       },
       "AdminSettingsResponse": {
         "type": "object",
-        "description": "Enabled feature gates for this instance (OAPEC-9 typed body).",
+        "description": "Enabled feature gates for this instance (typed body).",
         "required": [
           "service",
           "features"
@@ -8261,7 +8337,7 @@
       },
       "AdminSimulatorState": {
         "type": "object",
-        "description": "Simulator state (OAPEC-9 typed body).",
+        "description": "Simulator state (typed body).",
         "required": [
           "simulator"
         ],
@@ -8455,7 +8531,7 @@
       },
       "AggregationResponse": {
         "type": "object",
-        "description": "Whitelisted-SQL aggregation result (OAPEC-9 typed body).",
+        "description": "Whitelisted-SQL aggregation result (typed body).",
         "required": [
           "aggregation"
         ],
@@ -9057,6 +9133,56 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "CoreRoutingDecision": {
+        "type": "object",
+        "description": "Where a movement should be executed.",
+        "required": [
+          "executor"
+        ],
+        "properties": {
+          "balance_integration_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The balance integration that reads positions back."
+          },
+          "core_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "core_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "core_version_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The core version serving traffic, or `null` when the built-in ledger\nis authoritative (the normal case)."
+          },
+          "executor": {
+            "type": "string",
+            "description": "`bank8-ledger` when the built-in ledger executes the movement, or\n`external-core` when an integration is configured."
+          },
+          "postings_integration_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The postings integration that carries the movement to an external\ncore, when one is active."
           }
         }
       },
@@ -10027,9 +10153,92 @@
           "put"
         ]
       },
+      "ForwardPostingRequest": {
+        "type": "object",
+        "description": "A movement to forward to the core that owns the book.",
+        "required": [
+          "idempotency_key",
+          "instruction_type",
+          "debit_account",
+          "credit_account",
+          "amount"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string",
+            "description": "Money as a decimal string."
+          },
+          "credit_account": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "credit_address": {
+            "type": "string"
+          },
+          "debit_account": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "debit_address": {
+            "type": "string"
+          },
+          "denomination": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "The ledger batch this movement belongs to; the core uses it to\ndeduplicate so a retry cannot double-post."
+          },
+          "instruction_type": {
+            "type": "string"
+          }
+        }
+      },
+      "ForwardPostingResponse": {
+        "type": "object",
+        "description": "What happened to a forwarded movement.",
+        "required": [
+          "outcome",
+          "executor",
+          "attempts",
+          "needs_reconciliation"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "core_reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executor": {
+            "type": "string",
+            "description": "`external-core` when it was forwarded; `bank8-ledger` when the built-in\nledger owns this movement."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The core's own wording when it refused - never paraphrased."
+          },
+          "needs_reconciliation": {
+            "type": "boolean",
+            "description": "True when the movement needs reconciliation: a transport failure means\nit may or may not have landed."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`posted` | `rejected` | `unreachable` | `local`."
+          }
+        }
+      },
       "InitiateCardSessionRequest": {
         "type": "object",
-        "description": "`POST /v1/cards/sessions:initiate` - initiate an encrypted card session\n(client key exchange; delegates to the existing session handler).\nClient-initiated encrypted-session request (OAPEC-9 typed body).",
+        "description": "`POST /v1/cards/sessions:initiate` - initiate an encrypted card session\n(client key exchange; delegates to the existing session handler).\nClient-initiated encrypted-session request (typed body).",
         "required": [
           "card_id"
         ],
@@ -10558,7 +10767,7 @@
       },
       "ManualDecisionSubmitted": {
         "type": "object",
-        "description": "Manual-decision submission acknowledgement (OAPEC-9 typed body).",
+        "description": "Manual-decision submission acknowledgement (typed body).",
         "required": [
           "id",
           "status",

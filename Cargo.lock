@@ -668,14 +668,17 @@ dependencies = [
 name = "bank8-payments"
 version = "1.0.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "axum",
  "bank8",
+ "bank8-policy-harness",
  "base64 0.22.1",
  "chrono",
  "dotenvy",
  "futures-util",
  "hyper",
+ "rand 0.8.8",
  "reqwest 0.12.28",
  "rust_decimal",
  "rustls",
@@ -687,6 +690,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror 1.0.69",
  "tokio",
@@ -696,6 +700,7 @@ dependencies = [
  "tracing-subscriber",
  "utoipa",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -706,6 +711,14 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "bank8-policy-harness"
+version = "1.0.0"
+dependencies = [
+ "sentin8",
  "uuid",
 ]
 

@@ -5,7 +5,7 @@
 
 //! Cores & Core Versions - core banking system mappings.
 //! See `services/payments/DESIGN.md` §4.6 (Cores).
-//! A *core* is a named core banking system (e.g. "Temenos T24"). Each core
+//! A *core* is a named externally-operated core banking system. Each core
 //! owns one or more *versions*; the active version points at the
 //! postings & balance integration that actually serve traffic. Core
 //! migration strategies govern how traffic is shifted from one core to

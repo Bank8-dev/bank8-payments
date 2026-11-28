@@ -10,6 +10,17 @@
 //! summary report. The step processor is currently a stub - real integration
 //! will call the Mastercard MDES API via `reqwest`.
 
+/// `true` when this module returns **simulated** results rather than contacting
+/// a real counterparty.
+///
+/// This is MDES (tokenisation) step adapter, written against a documented protocol while
+/// awaiting a live counterparty. Nothing routes to it today, and
+/// `tests/simulated_exposure.rs` fails the build if any route ever does -
+/// shipping simulated results as real ones is the failure this flag exists to
+/// prevent. Delete the flag only when the adapter talks to the real system.
+pub const SIMULATED: bool = true;
+
+
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
@@ -56,6 +67,9 @@ pub struct MdesRequest {
 /// Response from an MDES step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MdesResponse {
+    /// Always `true`: this adapter is not connected to a real MDES endpoint.
+    /// A caller must never treat a simulated decision as a live one.
+    pub simulated: bool,
     pub step: MdesStep,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,9 +79,13 @@ pub struct MdesResponse {
 }
 
 /// Process one MDES step.
-/// Stub implementation - always returns `success` and, for the final
-/// (`Tokenisation`) step, generates a deterministic token reference derived
-/// from the card id and requestor id.
+/// Simulated step processor.
+///
+/// Returns the status `simulated_success` rather than `success`, so a caller
+/// cannot mistake a placeholder for a real MDES response even if it ignores the
+/// `simulated` flag. For the final (`Tokenisation`) step it derives a
+/// deterministic token reference from the card id and requestor id - it is a
+/// placeholder token, not one MDES issued.
 pub fn process_mdes_step(request: &MdesRequest) -> MdesResponse {
     let token_reference = match request.step {
         MdesStep::Tokenisation => Some(generate_token_reference(
@@ -77,8 +95,9 @@ pub fn process_mdes_step(request: &MdesRequest) -> MdesResponse {
         _ => None,
     };
     MdesResponse {
+        simulated: true,
         step: request.step,
-        status: "success".to_string(),
+        status: "simulated_success".to_string(),
         token_reference,
         error: None,
     }
@@ -182,7 +201,7 @@ mod tests {
     #[test]
     fn process_card_availability_success() {
         let r = process_mdes_step(&req(MdesStep::CardAvailability));
-        assert_eq!(r.status, "success");
+        assert_eq!(r.status, "simulated_success");
         assert_eq!(r.step, MdesStep::CardAvailability);
         assert!(r.token_reference.is_none());
         assert!(r.error.is_none());
@@ -191,21 +210,21 @@ mod tests {
     #[test]
     fn process_eligibility_success() {
         let r = process_mdes_step(&req(MdesStep::Eligibility));
-        assert_eq!(r.status, "success");
+        assert_eq!(r.status, "simulated_success");
         assert!(r.token_reference.is_none());
     }
 
     #[test]
     fn process_authentication_success() {
         let r = process_mdes_step(&req(MdesStep::Authentication));
-        assert_eq!(r.status, "success");
+        assert_eq!(r.status, "simulated_success");
         assert!(r.token_reference.is_none());
     }
 
     #[test]
     fn process_tokenisation_generates_token_reference() {
         let r = process_mdes_step(&req(MdesStep::Tokenisation));
-        assert_eq!(r.status, "success");
+        assert_eq!(r.status, "simulated_success");
         let token = r.token_reference.expect("token reference");
         assert!(uuid::Uuid::parse_str(&token).is_ok(), "token is a uuid");
     }

@@ -206,18 +206,165 @@ pub async fn process_b8_credit_transfer_inbound(
     Ok(B8FlowResult::ok(instruction_id, "settled"))
 }
 
+/// A mandate resolved for a direct-debit collection.
+///
+/// Resolving the mandate **before** creating the instruction is the whole point
+/// of a direct debit: a collection with no valid mandate must be rejected, not
+/// submitted to the scheme and disputed later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMandate {
+    pub mandate_id: Uuid,
+    /// The scheme's own mandate reference (e.g. the SEPA `MndtId`).
+    pub scheme_mandate_id: Option<String>,
+    /// The debtor account the mandate authorises collecting from.
+    pub debtor_account: Option<String>,
+    /// The maximum the mandate permits, when it declares one.
+    pub amount_limit: Option<rust_decimal::Decimal>,
+    /// The mandate's currency, when it declares one.
+    pub currency: Option<String>,
+}
+
+impl ResolvedMandate {
+    /// Whether a collection of `amount` in `currency` is inside the mandate's
+    /// authority.
+    ///
+    /// A mandate that declares a limit cannot be exceeded, and a mandate in one
+    /// currency cannot be used to collect another - either would be an
+    /// unauthorised debit, which the scheme will return and the customer will
+    /// dispute.
+    pub fn permits(&self, amount: rust_decimal::Decimal, currency: &str) -> Result<(), String> {
+        if let Some(limit) = self.amount_limit {
+            if amount > limit {
+                return Err(format!(
+                    "collection of {amount} exceeds the mandate limit {limit}"
+                ));
+            }
+        }
+        if let Some(mandate_currency) = self.currency.as_deref() {
+            if !mandate_currency.eq_ignore_ascii_case(currency) {
+                return Err(format!(
+                    "mandate is denominated in {mandate_currency}, collection is in {currency}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve the mandate authorising a direct-debit collection.
+///
+/// The reference is read from the pain.008 at `MndtId` (the ISO 20022 field) or
+/// `mandate_id` (this service's own spelling), and the mandate is looked up
+/// inside the caller's tenant context. Returns an error - never `Ok(None)` -
+/// when no usable mandate exists, because a collection without one must not be
+/// submitted.
+///
+/// A mandate that is not `active`, or that has expired, is treated as absent:
+/// the scheme would reject the collection, and submitting it would cost a
+/// return fee and a customer complaint.
+pub async fn resolve_mandate(
+    pool: &sqlx::PgPool,
+    env_id: Uuid,
+    pain008: &serde_json::Value,
+) -> Result<ResolvedMandate, String> {
+    let reference = pain008
+        .get("MndtId")
+        .or_else(|| pain008.get("mandate_id"))
+        .or_else(|| pain008.get("mandateId"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "the collection carries no mandate reference (MndtId), so it is not authorised".to_string()
+        })?;
+
+    let mut conn = pool.acquire().await.map_err(|e| format!("db: {e}"))?;
+    crate::handlers::set_tenant_context(&mut conn, env_id).await;
+
+    // Match on either the scheme's reference or our own record id, and require
+    // the mandate to be live right now.
+    let row = sqlx::query(
+        r#"SELECT id, scheme_mandate_id, debtor_account, amount_limit, currency
+             FROM mandates
+            WHERE env_id = $1
+              AND status = 'active'
+              AND (effective_to IS NULL OR effective_to >= now())
+              AND (scheme_mandate_id = $2 OR id::text = $2)
+            ORDER BY created_at DESC
+            LIMIT 1"#,
+    )
+    .bind(env_id)
+    .bind(reference)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| format!("mandate lookup: {e}"))?;
+
+    let Some(row) = row else {
+        return Err(format!(
+            "no active mandate {reference:?}: the collection is not authorised"
+        ));
+    };
+
+    use sqlx::Row as _;
+    Ok(ResolvedMandate {
+        mandate_id: row.get("id"),
+        scheme_mandate_id: row.get("scheme_mandate_id"),
+        debtor_account: row.get("debtor_account"),
+        amount_limit: row.get("amount_limit"),
+        currency: row.get("currency"),
+    })
+}
+
 /// Process a B8 direct debit outbound (pain.008).
 /// Validates, resolves the mandate, creates a pacs.003 instruction.
-/// Story.
+///
+/// The mandate is resolved **before** the instruction exists: a collection with
+/// no live mandate, or one outside the mandate's limit or currency, is returned
+/// to the caller as a failure and never reaches the scheme.
 pub async fn process_b8_direct_debit_outbound(
     pool: &sqlx::PgPool,
+    env_id: Uuid,
     pain008: &serde_json::Value,
 ) -> Result<B8FlowResult, String> {
     if let Err(e) = validate_pain008(pain008) {
         return Ok(B8FlowResult::err(e));
     }
-    // Mandate resolution (stub): would look up the mandate by ID.
+
+    // 1. Resolve the authorising mandate. No mandate, no collection.
+    let mandate = match resolve_mandate(pool, env_id, pain008).await {
+        Ok(m) => m,
+        Err(e) => return Ok(B8FlowResult::err(e)),
+    };
+
+    // 2. Check the collection is inside the mandate's authority.
+    let amount = pain008
+        .get("InstdAmt")
+        .and_then(|v| v.as_str())
+        .or_else(|| pain008.get("amount").and_then(|v| v.as_str()))
+        .and_then(|s| s.parse::<rust_decimal::Decimal>().ok())
+        .ok_or_else(|| "the collection carries no readable amount".to_string());
+    let amount = match amount {
+        Ok(a) => a,
+        Err(e) => return Ok(B8FlowResult::err(e)),
+    };
+    let currency = pain008
+        .get("Ccy")
+        .or_else(|| pain008.get("currency"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("EUR");
+    if let Err(e) = mandate.permits(amount, currency) {
+        return Ok(B8FlowResult::err(e));
+    }
+
+    // 3. Only an authorised collection becomes an instruction.
     let instruction_id = create_b8_instruction(pool, "b8_dd_outbound", pain008).await?;
+    tracing::info!(
+        %instruction_id,
+        mandate_id = %mandate.mandate_id,
+        %amount,
+        %currency,
+        "direct debit authorised by mandate and submitted"
+    );
     Ok(B8FlowResult::ok(instruction_id, "submitted"))
 }
 

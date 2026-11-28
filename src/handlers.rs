@@ -2823,10 +2823,14 @@ pub async fn execute_step(
                         .unwrap_or_else(submit_failure),
                 ),
                 ("b8", "direct_debit_outbound") => Ok(
-                    crate::b8_flows::process_b8_direct_debit_outbound(&state.pool, &req.input)
-                        .await
-                        .map(|r| submit_response(&r))
-                        .unwrap_or_else(submit_failure),
+                    crate::b8_flows::process_b8_direct_debit_outbound(
+                        &state.pool,
+                        a.env_id(),
+                        &req.input,
+                    )
+                    .await
+                    .map(|r| submit_response(&r))
+                    .unwrap_or_else(submit_failure),
                 ),
                 ("b8", "direct_debit_inbound") => Ok(
                     crate::b8_flows::process_b8_direct_debit_inbound(&state.pool, &req.input)
@@ -4530,8 +4534,16 @@ pub async fn create_card(
     });
     let encrypted_pan: Option<String> = match &req.pan {
         Some(pan) => {
-            let (_, priv_key) = crate::cards::CardEncryption::generate_key_pair();
-            crate::cards::CardEncryption::encrypt_pan(pan, priv_key.as_bytes()).ok()
+            // The PAN key comes from the platform's KMS/HSM boundary, never
+            // from a value minted on the request path. Absent a configured
+            // key the store fails closed (no PAN is persisted unprotected).
+            match crate::config::card_pan_key() {
+                Some(key) => crate::cards::CardEncryption::encrypt_pan(pan, &key).ok(),
+                None => {
+                    tracing::error!("card PAN key is not configured - refusing to store a PAN");
+                    None
+                }
+            }
         }
         None => None,
     };
@@ -6366,4 +6378,382 @@ mod tests {
         assert_eq!(req.state.as_deref(), Some("completed"));
         assert!(req.output.is_none());
     }
+}
+
+// ── CAP-7: legacy core interop routing decision ───────────────────────────
+
+/// Where a movement should be executed.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CoreRoutingDecision {
+    /// The core version serving traffic, or `null` when the built-in ledger
+    /// is authoritative (the normal case).
+    pub core_version_id: Option<Uuid>,
+    pub core_id: Option<Uuid>,
+    pub core_name: Option<String>,
+    /// `bank8-ledger` when the built-in ledger executes the movement, or
+    /// `external-core` when an integration is configured.
+    pub executor: String,
+    /// The postings integration that carries the movement to an external
+    /// core, when one is active.
+    pub postings_integration_id: Option<Uuid>,
+    /// The balance integration that reads positions back.
+    pub balance_integration_id: Option<Uuid>,
+}
+
+/// `GET /v1/cores/routing` - which core executes a movement.
+///
+/// This is the interop decision point: a bank running an externally-operated
+/// core maps it here once, and the payments pipeline asks this endpoint
+/// instead of hard-coding a destination. When no core has an active version
+/// with a postings integration, the answer is `bank8-ledger` - the built-in
+/// ledger is authoritative, which is the default for a greenfield install.
+///
+/// The read is deliberately cheap and side-effect free so it can be called on
+/// the money path's decision step.
+#[utoipa::path(
+    get,
+    path = "/v1/cores/routing",
+    responses(
+        (status = 200, description = "Routing decision", body = CoreRoutingDecision),
+        (status = 403, description = "Missing bank8:payments:cores:read scope"),
+    ),
+    security(("bank8:payments:cores:read" = [])),
+    tag = "payments",
+)]
+pub async fn core_routing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<CoreRoutingDecision>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:cores:read"),
+    )
+    .await?;
+    let mut conn = state.pool.acquire().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("db: {e}"),
+        )
+    })?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+
+    // The active version of any core that has a postings integration wins.
+    // Ordering by core name keeps the choice deterministic when several
+    // cores are configured - an operator can see why one was picked.
+    let row = sqlx::query(
+        r#"SELECT cv.id AS version_id, cv.core_id, cv.postings_integration_id,
+                  cv.balance_integration_id, c.name AS core_name
+             FROM core_versions cv
+             JOIN cores c ON c.id = cv.core_id AND c.env_id = cv.env_id
+            WHERE cv.env_id = $1
+              AND cv.status = 'active'
+              AND cv.postings_integration_id IS NOT NULL
+            ORDER BY c.name
+            LIMIT 1"#,
+    )
+    .bind(a.env_id())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("db: {e}"),
+        )
+    })?;
+
+    Ok(Json(match row {
+        Some(row) => CoreRoutingDecision {
+            core_version_id: Some(row.get("version_id")),
+            core_id: Some(row.get("core_id")),
+            core_name: Some(row.get("core_name")),
+            executor: "external-core".into(),
+            postings_integration_id: Some(row.get("postings_integration_id")),
+            balance_integration_id: row.get("balance_integration_id"),
+        },
+        None => CoreRoutingDecision {
+            core_version_id: None,
+            core_id: None,
+            core_name: None,
+            executor: "bank8-ledger".into(),
+            postings_integration_id: None,
+            balance_integration_id: None,
+        },
+    }))
+}
+
+// ── CAP-9: forward a movement to an externally-operated core ──────────────
+
+/// A movement to forward to the core that owns the book.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ForwardPostingRequest {
+    /// The ledger batch this movement belongs to; the core uses it to
+    /// deduplicate so a retry cannot double-post.
+    pub idempotency_key: String,
+    pub instruction_type: String,
+    pub debit_account: Uuid,
+    #[serde(default = "default_address_v2")]
+    pub debit_address: String,
+    pub credit_account: Uuid,
+    #[serde(default = "default_address_v2")]
+    pub credit_address: String,
+    /// Money as a decimal string.
+    pub amount: String,
+    #[serde(default = "default_denom_v2")]
+    pub denomination: String,
+}
+
+fn default_address_v2() -> String {
+    "DEFAULT".into()
+}
+fn default_denom_v2() -> String {
+    "CAD".into()
+}
+
+/// What happened to a forwarded movement.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ForwardPostingResponse {
+    /// `posted` | `rejected` | `unreachable` | `local`.
+    pub outcome: String,
+    /// `external-core` when it was forwarded; `bank8-ledger` when the built-in
+    /// ledger owns this movement.
+    pub executor: String,
+    pub core_reference: Option<String>,
+    /// The core's own wording when it refused - never paraphrased.
+    pub message: Option<String>,
+    pub attempts: u32,
+    /// True when the movement needs reconciliation: a transport failure means
+    /// it may or may not have landed.
+    pub needs_reconciliation: bool,
+}
+
+/// `POST /v1/cores/forward` - execute a movement on the core that owns it.
+///
+/// This is the other half of `GET /v1/cores/routing`: routing says *where*, this
+/// does it. When the built-in ledger is authoritative the response is `local`
+/// and the caller should post through the normal posting endpoint - forwarding
+/// never books locally, because the whole point of an external core is that
+/// *it* holds the book.
+///
+/// Failure policy, which is the part that matters:
+///
+/// * a **rejection** from the core is final and is never retried - retrying a
+///   refusal is how a duplicate posting happens;
+/// * a **transport** failure is retried, and if it still fails the movement is
+///   reported `unreachable` with `needs_reconciliation` set, because it may or
+///   may not have landed;
+/// * a core **configured but unreachable** fails closed rather than silently
+///   booking against a book the bank believes it replaced.
+#[utoipa::path(
+    post,
+    path = "/v1/cores/forward",
+    request_body = ForwardPostingRequest,
+    responses(
+        (status = 200, description = "Forwarding outcome", body = ForwardPostingResponse),
+        (status = 400, description = "The instruction is structurally invalid"),
+        (status = 403, description = "Missing bank8:payments:cores:write scope"),
+        (status = 409, description = "A core is configured but has no reachable endpoint"),
+    ),
+    security(("bank8:payments:cores:write" = [])),
+    tag = "payments",
+)]
+pub async fn forward_posting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ForwardPostingRequest>,
+) -> Result<Json<ForwardPostingResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:cores:write"),
+    )
+    .await?;
+
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+
+    // Which core owns this movement?
+    let row = sqlx::query(
+        r#"SELECT cv.postings_integration_id, cv.core_id, i.config
+             FROM core_versions cv
+             LEFT JOIN integrations i ON i.id = cv.postings_integration_id
+            WHERE cv.env_id = $1
+              AND cv.status = 'active'
+              AND cv.postings_integration_id IS NOT NULL
+            ORDER BY cv.core_id
+            LIMIT 1"#,
+    )
+    .bind(a.env_id())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    let integration_id: Option<String> = row.as_ref().and_then(|r| {
+        r.get::<Option<Uuid>, _>("postings_integration_id")
+            .map(|u| u.to_string())
+    });
+    let config: Option<serde_json::Value> = row
+        .as_ref()
+        .and_then(|r| r.get::<Option<serde_json::Value>, _>("config"));
+
+    // Decide. No active external core means the built-in ledger owns it.
+    let endpoint = match crate::core_forward::endpoint_for(
+        if integration_id.is_some() {
+            "external-core"
+        } else {
+            "bank8-ledger"
+        },
+        integration_id.as_deref(),
+        config.as_ref(),
+    ) {
+        Ok(Some(endpoint)) => endpoint,
+        Ok(None) => {
+            return Ok(Json(ForwardPostingResponse {
+                outcome: "local".into(),
+                executor: "bank8-ledger".into(),
+                core_reference: None,
+                message: Some(
+                    "no external core is configured; post through /v1/postings".into(),
+                ),
+                attempts: 0,
+                needs_reconciliation: false,
+            }))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, env_id = %a.env_id(), "core forwarding failed closed");
+            return Err((StatusCode::CONFLICT, e.to_string()));
+        }
+    };
+
+    let posting = crate::core_forward::ForwardPosting {
+        integration_id: endpoint.integration_id.clone(),
+        idempotency_key: req.idempotency_key.clone(),
+        instruction_type: req.instruction_type.clone(),
+        debit: crate::core_forward::ForwardLeg {
+            account: req.debit_account.to_string(),
+            address: req.debit_address.clone(),
+            amount: req.amount.clone(),
+        },
+        credit: crate::core_forward::ForwardLeg {
+            account: req.credit_account.to_string(),
+            address: req.credit_address.clone(),
+            amount: req.amount.clone(),
+        },
+        denomination: req.denomination.clone(),
+    };
+
+    // Validate before it leaves the service: a malformed movement must not
+    // reach a core where its rejection would look like a business decision.
+    if let Err(e) = crate::core_forward::validate(&posting) {
+        return Err((StatusCode::BAD_REQUEST, e.to_string()));
+    }
+
+    let outcome = forward_with_retry(&state, &endpoint, &posting).await;
+
+    // Record the outcome so an unreconciled forwarding is visible to an
+    // operator rather than living only in a log line.
+    let (kind, reference, message, attempts) = match &outcome {
+        crate::core_forward::ForwardOutcome::Posted { core_reference } => (
+            "posted",
+            Some(core_reference.clone()),
+            None,
+            endpoint.max_attempts.min(1),
+        ),
+        crate::core_forward::ForwardOutcome::Rejected { status, message } => {
+            ("rejected", None, Some(format!("{status}: {message}")), 1)
+        }
+        crate::core_forward::ForwardOutcome::Unreachable { attempts, reason } => {
+            ("unreachable", None, Some(reason.clone()), *attempts)
+        }
+    };
+
+    let _ = sqlx::query(
+        r#"INSERT INTO core_forwards
+             (env_id, idempotency_key, integration_id, instruction_type, amount,
+              denomination, outcome, core_reference, message, attempts)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           ON CONFLICT (env_id, idempotency_key) DO NOTHING"#,
+    )
+    .bind(a.env_id())
+    .bind(&req.idempotency_key)
+    .bind(&endpoint.integration_id)
+    .bind(&req.instruction_type)
+    .bind(&req.amount)
+    .bind(&req.denomination)
+    .bind(kind)
+    .bind(reference.as_deref())
+    .bind(message.as_deref())
+    .bind(attempts as i32)
+    .execute(&mut *conn)
+    .await;
+
+    Ok(Json(ForwardPostingResponse {
+        outcome: kind.into(),
+        executor: "external-core".into(),
+        core_reference: reference,
+        message,
+        attempts,
+        needs_reconciliation: matches!(
+            outcome,
+            crate::core_forward::ForwardOutcome::Unreachable { .. }
+        ),
+    }))
+}
+
+/// Send the movement, retrying only transient failures.
+async fn forward_with_retry(
+    state: &AppState,
+    endpoint: &crate::core_forward::CoreEndpoint,
+    posting: &crate::core_forward::ForwardPosting,
+) -> crate::core_forward::ForwardOutcome {
+    let Some(http) = state.config.core_forward_http.as_ref() else {
+        return crate::core_forward::ForwardOutcome::Unreachable {
+            attempts: 0,
+            reason: "core forwarding transport is not provisioned".into(),
+        };
+    };
+
+    let mut attempts = 0u32;
+    let mut last = crate::core_forward::ForwardOutcome::Unreachable {
+        attempts: 0,
+        reason: "no attempt was made".into(),
+    };
+
+    while attempts < endpoint.max_attempts {
+        attempts += 1;
+        let response = http
+            .post(endpoint.postings_url())
+            .timeout(endpoint.timeout)
+            .json(posting)
+            .send()
+            .await;
+
+        let outcome = match response {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let body = resp.text().await.unwrap_or_default();
+                crate::core_forward::classify(status, &body)
+            }
+            Err(e) => crate::core_forward::ForwardOutcome::Unreachable {
+                attempts,
+                reason: format!("transport: {e}"),
+            },
+        };
+
+        if !crate::core_forward::is_retryable(&outcome) {
+            return outcome;
+        }
+        last = match outcome {
+            crate::core_forward::ForwardOutcome::Unreachable { reason, .. } => {
+                crate::core_forward::ForwardOutcome::Unreachable { attempts, reason }
+            }
+            other => other,
+        };
+    }
+
+    last
 }

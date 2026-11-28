@@ -47,6 +47,14 @@ pub async fn build_state(
     // the identity; the registry map authorizes the flow scopes
     // (registration.rs::M2M_GRANTS). Non-fatal - those calls degrade to
     // the documented dev-plain client until the next boot.
+    // CAP-9: forwarding transport for an externally-operated core. Its own
+    // workload so a core integration can be revoked independently.
+    match build_workload_http(&config.sentin8_auth_issuer, "payments-core-forward").await {
+        Ok(http) => config.core_forward_http = Some(http),
+        Err(e) => {
+            tracing::warn!(error = %e, "payments-core-forward transport unavailable - forwarding to an external core will fail closed")
+        }
+    }
     match build_workload_http(&config.sentin8_auth_issuer, "payments-worker-flow").await {
         Ok(http) => config.flow_http = Some(http),
         Err(e) => {
@@ -274,7 +282,9 @@ pub fn routes(
             post(handlers::create_core).get(handlers::list_cores),
         )
         .route(
-            "/v1/cores/{id}",
+            "/v1/cores/routing", get(crate::handlers::core_routing))
+        .route("/v1/cores/forward", post(crate::handlers::forward_posting))
+        .route("/v1/cores/{id}",
             get(handlers::get_core)
                 .patch(handlers::update_core)
                 .delete(handlers::delete_core),

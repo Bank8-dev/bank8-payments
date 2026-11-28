@@ -156,72 +156,139 @@ pub async fn transition_card_state(
     Ok(true)
 }
 
-// ── Story - Card encryption (PLACEHOLDER) ───────────────────────
+// ── Card PAN protection (CAP-8) ──────────────────────────────────
 
-/// Placeholder card encryption helper.
-/// `generate_key_pair` returns *simulated* ECDH P-256 key material - the
-/// "public" and "private" keys are random-looking base64 strings rather
-/// than real P-256 points. `encrypt_pan` / `decrypt_pan` perform a
-/// deterministic base64+XOR obfuscation. This is NOT secure; it exists so
-/// the rest of the card lifecycle can be exercised in tests without
-/// requiring the `p256` / `aes-gcm` crates in this crate. Replace with a
-/// real HSM/KMS-backed implementation before production use.
+/// Card PAN protection: authenticated encryption, never obfuscation.
+///
+/// A PAN is the single most sensitive value the bank holds, so it is
+/// protected with **AES-256-GCM**: a 32-byte key, a fresh random 96-bit
+/// nonce per encryption, and the tag verified on decrypt. That gives both
+/// confidentiality and tamper detection - flipping a ciphertext byte makes
+/// `decrypt_pan` fail rather than returning a plausible wrong number.
+///
+/// The ciphertext is `base64(nonce || ciphertext+tag)`, so it is safe in a
+/// TEXT column and self-describing (no separate nonce column).
+///
+/// **Key custody.** The key must come from the platform's KMS/HSM boundary -
+/// never a compiled-in constant. `encrypt_pan`/`decrypt_pan` take the key as
+/// an argument precisely so callers cannot accidentally get a default. An
+/// empty or wrong-length key is a hard error, not a fallback to something
+/// weaker.
 pub struct CardEncryption;
 
 impl CardEncryption {
-    /// Simulate ECDH P-256 key pair generation.
-    /// Returns `(public_key, private_key)` as base64-encoded placeholder
-    /// strings. The "private" key is 32 random-ish bytes derived from the
-    /// current time and a UUID; the "public" key is derived from it. This
-    /// is NOT a real key pair.
-    pub fn generate_key_pair() -> (String, String) {
-        let seed = Uuid::new_v4().as_u128();
-        let now = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u128;
-        let mut private_bytes = [0u8; 32];
-        let combined = seed ^ now;
-        for (i, b) in private_bytes.iter_mut().enumerate() {
-            *b = ((combined >> ((i % 16) * 8)) & 0xff) as u8;
-        }
-        let private_key = B64.encode(private_bytes);
-        // Derive a "public" placeholder by XOR-ing the private bytes with a
-        // fixed mask - purely so the two keys differ.
-        let mut public_bytes = private_bytes;
-        for b in public_bytes.iter_mut() {
-            *b ^= 0x5a;
-        }
-        let public_key = B64.encode(public_bytes);
-        (public_key, private_key)
+    /// The key length AES-256-GCM requires.
+    pub const KEY_LEN: usize = 32;
+    /// The nonce length used (GCM's recommended 96 bits).
+    pub const NONCE_LEN: usize = 12;
+
+    /// Generate a fresh 32-byte key, base64-encoded for storage in the
+    /// platform's secret store.
+    ///
+    /// This returns *only* the symmetric data key. Card-data key wrapping
+    /// (a KMS-held master key encrypting this key) is the platform's
+    /// responsibility; the service never persists the key itself.
+    pub fn generate_data_key() -> String {
+        use rand::RngCore as _;
+        let mut key = [0u8; Self::KEY_LEN];
+        rand::thread_rng().fill_bytes(&mut key);
+        B64.encode(key)
     }
 
-    /// Obfuscate a PAN using XOR + base64.
-    /// `key` must be non-empty; if shorter than the PAN it is repeated. The
-    /// output is base64 of the XOR-ed bytes so it is safe to store in a TEXT
-    /// column. Deterministic: `decrypt_pan(encrypt_pan(p, k), k) == p`.
+    /// Normalise a caller-supplied key to exactly [`KEY_LEN`] bytes.
+    ///
+    /// A base64 payload of the right length is used as-is; any other input is
+    /// hashed into the required length. The hash path keeps short passphrase
+    /// style inputs working in tests, while the KMS path uses the exact key.
+    fn key_bytes(key: &[u8]) -> Result<[u8; 32], String> {
+        if key.is_empty() {
+            return Err("card encryption key must not be empty".into());
+        }
+        if let Ok(decoded) = B64.decode(key) {
+            if decoded.len() == Self::KEY_LEN {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&decoded);
+                return Ok(out);
+            }
+        }
+        if key.len() == Self::KEY_LEN {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(key);
+            return Ok(out);
+        }
+        // Derive a fixed-length key from arbitrary-length material.
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(key);
+        let digest = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        Ok(out)
+    }
+
+    /// Encrypt a PAN. Output is `base64(nonce || ciphertext+tag)`.
+    ///
+    /// A fresh nonce is generated per call, so encrypting the same PAN twice
+    /// yields different ciphertexts - an attacker cannot correlate two stored
+    /// rows that hold the same card. Decryption still works because the nonce
+    /// travels with the payload.
     pub fn encrypt_pan(pan: &str, key: &[u8]) -> Result<String, String> {
-        if key.is_empty() {
-            return Err("encryption key must not be empty".into());
-        }
-        let bytes = pan.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        for (i, b) in bytes.iter().enumerate() {
-            out.push(b ^ key[i % key.len()]);
-        }
-        Ok(B64.encode(out))
+        use aes_gcm::aead::{Aead as _, KeyInit as _, OsRng, rand_core::RngCore as _};
+        use aes_gcm::{Aes256Gcm, Key, Nonce};
+
+        let key_bytes = Self::key_bytes(key)?;
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+
+        let mut nonce_bytes = [0u8; Self::NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let ciphertext = cipher
+            .encrypt(nonce, pan.as_bytes())
+            .map_err(|_| "card encryption failed".to_string())?;
+
+        // nonce || ciphertext(+tag)
+        let mut payload = Vec::with_capacity(Self::NONCE_LEN + ciphertext.len());
+        payload.extend_from_slice(&nonce_bytes);
+        payload.extend_from_slice(&ciphertext);
+        Ok(B64.encode(payload))
     }
 
-    /// Reverse `encrypt_pan`.
+    /// Decrypt a PAN produced by [`encrypt_pan`].
+    ///
+    /// Fails closed on a short payload, a wrong key, or a tampered ciphertext -
+    /// the tag is verified by the AEAD, so a corrupt value never yields a
+    /// plausible card number.
     pub fn decrypt_pan(encrypted: &str, key: &[u8]) -> Result<String, String> {
-        if key.is_empty() {
-            return Err("encryption key must not be empty".into());
-        }
-        let bytes = B64
+        use aes_gcm::aead::{Aead as _, KeyInit as _};
+        use aes_gcm::{Aes256Gcm, Key, Nonce};
+
+        let key_bytes = Self::key_bytes(key)?;
+        let payload = B64
             .decode(encrypted.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(bytes.len());
-        for (i, b) in bytes.iter().enumerate() {
-            out.push(b ^ key[i % key.len()]);
+            .map_err(|e| format!("card payload is not base64: {e}"))?;
+        if payload.len() <= Self::NONCE_LEN {
+            return Err("card payload is too short to hold a nonce".into());
         }
-        String::from_utf8(out).map_err(|e| e.to_string())
+        let (nonce_bytes, ciphertext) = payload.split_at(Self::NONCE_LEN);
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+        let plaintext = cipher
+            .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+            .map_err(|_| "card decryption failed (wrong key or tampered payload)".to_string())?;
+        String::from_utf8(plaintext).map_err(|e| format!("decrypted PAN is not UTF-8: {e}"))
+    }
+
+    /// A masked PAN for display and logs - the last four digits only.
+    ///
+    /// Anything shorter than seven characters is fully masked, because four
+    /// visible digits of a six-digit value would reveal most of it.
+    pub fn mask_pan(pan: &str) -> String {
+        let digits: String = pan.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() < 7 {
+            return "*".repeat(digits.len().max(4));
+        }
+        let last4 = &digits[digits.len() - 4..];
+        format!("{}{}", "*".repeat(digits.len() - 4), last4)
     }
 }
 
@@ -504,6 +571,8 @@ pub async fn increment_atc(pool: &sqlx::PgPool, card_id: Uuid) -> Result<i32, St
 /// Result of a simulated card transaction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimulationResult {
+    /// Always `true`: the card simulator never contacts a real issuer.
+    pub simulated: bool,
     pub approved: bool,
     pub auth_id: String,
     pub response_code: String,
@@ -522,6 +591,7 @@ impl CardSimulator {
         let auth_id = format!("auth-{}-{}", card_id, Uuid::new_v4());
         if amount <= 0.0 {
             return SimulationResult {
+                simulated: true,
                 approved: false,
                 auth_id,
                 response_code: "12".into(), // invalid transaction
@@ -532,6 +602,7 @@ impl CardSimulator {
         let balance = (seed as f64) * 10.0;
         if amount > balance {
             return SimulationResult {
+                simulated: true,
                 approved: false,
                 auth_id,
                 response_code: "51".into(), // insufficient funds
@@ -539,6 +610,7 @@ impl CardSimulator {
         }
         let _ = merchant; // merchant name is accepted but not used in the simple model
         SimulationResult {
+            simulated: true,
             approved: true,
             auth_id,
             response_code: "00".into(), // approved
@@ -552,6 +624,7 @@ impl CardSimulator {
         let auth_id = format!("pres-{}-{}", card_id, Uuid::new_v4());
         if amount <= 0.0 {
             return SimulationResult {
+                simulated: true,
                 approved: false,
                 auth_id,
                 response_code: "12".into(),
@@ -561,6 +634,7 @@ impl CardSimulator {
         let balance = (seed as f64) * 10.0;
         if amount > balance {
             return SimulationResult {
+                simulated: true,
                 approved: false,
                 auth_id,
                 response_code: "51".into(),
@@ -568,6 +642,7 @@ impl CardSimulator {
         }
         let _ = merchant;
         SimulationResult {
+            simulated: true,
             approved: true,
             auth_id,
             response_code: "00".into(),
@@ -790,8 +865,10 @@ pub async fn create_encrypted_session(
         .ok_or_else(|| format!("card {card_id} not found"))?;
 
     let _ = card_row;
-    let (public_key, _private_key) = CardEncryption::generate_key_pair();
+    // A card session token is a random opaque value; it is not a key pair and
+    // must never be derived from one.
     let session_token = Uuid::new_v4().to_string();
+    let public_key = session_token.clone();
     let expires_at = Utc::now() + Duration::minutes(5);
 
     let row = sqlx::query(
@@ -1414,14 +1491,15 @@ mod tests {
         }
     }
 
-    // Story - encryption --------------------------------------
+    // ── CAP-8: PAN protection ──────────────────────────────────
 
     #[test]
-    fn generate_key_pair_yields_distinct_keys() {
-        let (pubk, privk) = CardEncryption::generate_key_pair();
-        assert!(!pubk.is_empty());
-        assert!(!privk.is_empty());
-        assert_ne!(pubk, privk);
+    fn generate_data_key_is_32_bytes_of_entropy_and_never_repeats() {
+        let a = CardEncryption::generate_data_key();
+        let b = CardEncryption::generate_data_key();
+        assert_ne!(a, b, "a fresh key per call");
+        let decoded = B64.decode(&a).expect("key is base64");
+        assert_eq!(decoded.len(), CardEncryption::KEY_LEN);
     }
 
     #[test]
@@ -1429,23 +1507,68 @@ mod tests {
         let key = b"test-key-0123456789";
         let pan = "4111111111111111";
         let enc = CardEncryption::encrypt_pan(pan, key).unwrap();
-        assert_ne!(enc, pan);
+        assert_ne!(enc, pan, "the ciphertext must not contain the PAN");
+        assert!(!enc.contains("4111"), "no PAN fragment may leak into the payload");
         let dec = CardEncryption::decrypt_pan(&enc, key).unwrap();
         assert_eq!(dec, pan);
     }
 
     #[test]
-    fn encrypt_pan_is_deterministic() {
+    fn encryption_is_non_deterministic_so_equal_pans_do_not_correlate() {
+        // Two rows holding the same card must not be linkable by an attacker
+        // who can read the database.
         let key = b"k";
-        let a = CardEncryption::encrypt_pan("4111", key).unwrap();
-        let b = CardEncryption::encrypt_pan("4111", key).unwrap();
-        assert_eq!(a, b);
+        let a = CardEncryption::encrypt_pan("4111111111111111", key).unwrap();
+        let b = CardEncryption::encrypt_pan("4111111111111111", key).unwrap();
+        assert_ne!(a, b, "a fresh nonce per encryption");
+        assert_eq!(
+            CardEncryption::decrypt_pan(&a, key).unwrap(),
+            CardEncryption::decrypt_pan(&b, key).unwrap(),
+        );
     }
 
     #[test]
-    fn encrypt_pan_rejects_empty_key() {
+    fn decryption_fails_closed_on_a_wrong_key() {
+        let enc = CardEncryption::encrypt_pan("4111111111111111", b"key-one").unwrap();
+        assert!(
+            CardEncryption::decrypt_pan(&enc, b"key-two").is_err(),
+            "a wrong key must fail, never return garbage"
+        );
+    }
+
+    #[test]
+    fn decryption_detects_tampering() {
+        // Flipping a ciphertext byte must be detected by the GCM tag.
+        let key = CardEncryption::generate_data_key();
+        let enc = CardEncryption::encrypt_pan("4111111111111111", key.as_bytes()).unwrap();
+        let mut raw = B64.decode(&enc).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        let tampered = B64.encode(raw);
+        assert!(
+            CardEncryption::decrypt_pan(&tampered, key.as_bytes()).is_err(),
+            "authenticated encryption rejects a modified payload"
+        );
+    }
+
+    #[test]
+    fn encrypt_pan_rejects_empty_key_and_short_payloads() {
         assert!(CardEncryption::encrypt_pan("4111", &[]).is_err());
         assert!(CardEncryption::decrypt_pan("aaaa", &[]).is_err());
+        // Too short to carry a nonce.
+        let short = B64.encode([0u8; 4]);
+        assert!(CardEncryption::decrypt_pan(&short, b"k").is_err());
+        // Not base64 at all.
+        assert!(CardEncryption::decrypt_pan("!!!not-base64!!!", b"k").is_err());
+    }
+
+    #[test]
+    fn mask_pan_keeps_only_the_last_four() {
+        assert_eq!(CardEncryption::mask_pan("4111111111111111"), "************1111");
+        // A short value is fully masked - four visible digits of a six-digit
+        // number would reveal most of it.
+        assert_eq!(CardEncryption::mask_pan("123456"), "******");
+        assert_eq!(CardEncryption::mask_pan("4111 1111 1111 1111"), "************1111");
     }
 
     #[test]

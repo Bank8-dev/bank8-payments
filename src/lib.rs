@@ -11,6 +11,7 @@ pub mod app_auth;
 pub mod auth;
 pub mod b8_flows;
 pub mod calendars;
+pub mod core_forward;
 pub mod cards;
 pub mod clu;
 pub mod config;

@@ -950,3 +950,44 @@ BEGIN
         GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA payments TO bank8_payments_service;
     END IF;
 END $$;
+
+-- ── CAP-9: forwarding to an externally-operated core ──────────────────────
+--
+-- Every forwarded movement is recorded, so an unreconciled forwarding (the
+-- core was unreachable, so the movement may or may not have landed) is
+-- visible to an operator instead of living only in a log line.
+--
+-- `idempotency_key` is the ledger batch, so a retried forwarding converges and
+-- an operator can ask "did this movement reach the core?" by key.
+
+CREATE TABLE IF NOT EXISTS payments.core_forwards (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id            UUID NOT NULL,
+    idempotency_key   TEXT NOT NULL,
+    integration_id    TEXT NOT NULL,
+    instruction_type  TEXT NOT NULL,
+    amount            NUMERIC(28,10) NOT NULL,
+    denomination      TEXT NOT NULL,
+    -- posted | rejected | unreachable
+    outcome           TEXT NOT NULL CHECK (outcome IN ('posted', 'rejected', 'unreachable')),
+    core_reference    TEXT,
+    message           TEXT,
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (env_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_payments_core_forwards_unreconciled
+    ON payments.core_forwards (env_id, created_at DESC)
+    WHERE outcome = 'unreachable';
+
+SELECT payments.enable_rls('payments.core_forwards');
+
+-- The payments service role reads and writes forwarding evidence; it never
+-- updates or deletes it (a recorded forwarding is history).
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bank8_payments_service') THEN
+        GRANT SELECT, INSERT ON payments.core_forwards TO bank8_payments_service;
+    END IF;
+END $$;

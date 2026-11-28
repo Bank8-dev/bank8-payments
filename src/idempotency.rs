@@ -39,7 +39,7 @@ pub fn derive_from_message(message_id: &str, message_type: &str) -> Uuid {
 
 /// Derive a UUIDv5 idempotency key from a raw ISO 20022 JSON payload.
 /// Extracts `message_id` and `message_type` from the payload and derives
-/// the key. Falls back to the entire serialized payload if fields are
+/// the key. Falls back to the canonicalised payload if those fields are
 /// missing.
 pub fn derive_from_payload(payload: &serde_json::Value) -> Uuid {
     let msg_id = payload
@@ -54,9 +54,49 @@ pub fn derive_from_payload(payload: &serde_json::Value) -> Uuid {
     match (msg_id, msg_type) {
         (Some(id), Some(ty)) => derive_from_message(id, ty),
         _ => {
-            // Fall back to a hash of the entire payload.
-            derive_idempotency_key(&payload.to_string())
+            // Canonicalise before hashing. `serde_json` preserves insertion
+            // order when the `preserve_order` feature is enabled anywhere in
+            // the dependency graph, so `to_string()` would otherwise produce a
+            // different key for the same instruction encoded with its fields in
+            // a different order - and two encodings of one payment would both
+            // be applied.
+            derive_idempotency_key(&canonical_json(payload))
         }
+    }
+}
+
+/// Render a JSON value with object keys sorted at every level, so two
+/// semantically identical documents serialise to the same bytes.
+///
+/// Arrays keep their order (order is meaningful in an array), only object keys
+/// are reordered.
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let inner = entries
+                .into_iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()),
+                        canonical_json(v)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{inner}}}")
+        }
+        serde_json::Value::Array(items) => {
+            let inner = items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{inner}]")
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".into()),
     }
 }
 

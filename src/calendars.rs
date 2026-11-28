@@ -11,9 +11,9 @@
 //! - `BusinessDayDefinition`
 //! - `CalendarConfig`
 //! - `is_business_day` / `calculate_cutoff_period` / `calculate_processing_period`
-//! - `register_recurring_schedule` (stub - registers with Cron)
+//! - `register_recurring_schedule` (registers with Cron)
 //! - HTTP handlers for calendars and business day definitions
-//! - `TipsSweeperConfig` and `run_tips_sweeper` (Story )
+//! - `TipsSweeperConfig` (see `run_tips_sweeper` - currently unimplemented)
 
 use axum::{
     extract::State,
@@ -289,28 +289,24 @@ impl Default for TipsSweeperConfig {
     }
 }
 
-/// Run the TIPS sweeper - poll for pending TIPS payments and check their
-/// status. This is a stub; in production it would loop on a timer and call
-/// the TIPS scheme adapter to query payment status.
-/// Story.
+/// Poll pending TIPS payments for status changes.
+///
+/// **Not implemented.** A sweeper's job is to ask the TIPS scheme adapter
+/// whether a pending payment has settled; there is no such adapter, so this
+/// function cannot do its job. It previously counted pending instructions and
+/// logged "poll (stub)", which reads like a working sweeper that found nothing
+/// to do - the worst kind of placeholder, because an operator watching the logs
+/// would believe settlements were being chased.
+///
+/// It now refuses. Nothing calls it; when the scheme adapter exists, implement
+/// the status query here and remove this function's entry from
+/// `tests/simulated_exposure.rs`.
 pub async fn run_tips_sweeper(
-    pool: &sqlx::PgPool,
-    config: &TipsSweeperConfig,
+    _pool: &sqlx::PgPool,
+    _config: &TipsSweeperConfig,
 ) -> Result<(), String> {
-    let count: i64 = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*)::BIGINT FROM instructions WHERE state = 'pending'",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("tips sweeper query: {e}"))?;
-    tracing::info!(
-        pending = count,
-        poll_interval_seconds = config.poll_interval_seconds,
-        threshold_seconds = config.threshold_seconds,
-        max_requests_per_payment = config.max_requests_per_payment,
-        "tips sweeper poll (stub)"
-    );
-    Ok(())
+    Err("the TIPS sweeper cannot poll payment status: no TIPS scheme adapter is configured,          so pending payments are not being chased"
+        .into())
 }
 
 // ── HTTP handlers ───────────────────────────────────────────────────────

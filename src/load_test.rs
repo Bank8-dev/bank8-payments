@@ -10,6 +10,17 @@
 //! metrics suitable for CI smoke tests and capacity-planning dry runs.
 //! See `services/payments/DESIGN.md`.
 
+/// `true` when this module returns **simulated** results rather than contacting
+/// a real counterparty.
+///
+/// This is Load-test runner, written against a documented protocol while
+/// awaiting a live counterparty. Nothing routes to it today, and
+/// `tests/simulated_exposure.rs` fails the build if any route ever does -
+/// shipping simulated results as real ones is the failure this flag exists to
+/// prevent. Delete the flag only when the adapter talks to the real system.
+pub const SIMULATED: bool = true;
+
+
 use serde::{Deserialize, Serialize};
 
 // ── Configuration ──────────────────────────────────────────────────────

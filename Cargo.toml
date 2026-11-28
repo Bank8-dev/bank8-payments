@@ -48,8 +48,19 @@ anyhow = "1"
 rust_decimal = { version = "1", features = ["serde-with-str", "db-postgres"] }
 futures-util = "0.3"
 base64 = "0.22"
+# CAP-8: authenticated encryption for card PANs. A PAN is never stored
+# under a reversible obfuscation - AES-256-GCM with a random nonce gives
+# confidentiality AND tamper detection.
+aes-gcm = { version = "0.10", features = ["aes"] }
+rand = "0.8"
+sha2 = "0.10"
+zeroize = "1"
 serde_yaml = "0.9"
 utoipa = { version = "5", features = ["chrono", "uuid", "decimal"] }
 sentin8-cron-sdk = { git = "https://github.com/Sentin8/sentin8-cron", tag = "cron-sdk-v1.0.0" }
 sentin8-flow-sdk = { git = "https://github.com/Sentin8/sentin8-flow", tag = "flow-sdk-v1.0.0" }
 sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "func-sdk-v1.0.0" }
+
+[dev-dependencies]
+# Shared Sentin8:Policy contract - one copy instead of eight (TST-11).
+bank8-policy-harness = { path = "../bank8-policy-harness" }

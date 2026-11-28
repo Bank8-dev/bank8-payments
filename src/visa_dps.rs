@@ -9,6 +9,17 @@
 //! card/account synchronisation, and AP (Account Processing) balance file
 //! upload. All network calls are stubbed pending real Visa DPS connectivity.
 
+/// `true` when this module returns **simulated** results rather than contacting
+/// a real counterparty.
+///
+/// This is Visa DPS (card scheme) authorisation adapter, written against a documented protocol while
+/// awaiting a live counterparty. Nothing routes to it today, and
+/// `tests/simulated_exposure.rs` fails the build if any route ever does -
+/// shipping simulated results as real ones is the failure this flag exists to
+/// prevent. Delete the flag only when the adapter talks to the real system.
+pub const SIMULATED: bool = true;
+
+
 use serde::{Deserialize, Serialize};
 
 /// Visa DPS message type.
@@ -51,6 +62,9 @@ pub struct VisaDpsRequest {
 /// Response from a Visa DPS message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisaDpsResponse {
+    /// Always `true`: this adapter is not connected to a real Visa DPS
+    /// endpoint. A caller must never treat a simulated decision as a live one.
+    pub simulated: bool,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_id: Option<String>,
@@ -69,18 +83,21 @@ pub fn process_visa_dps(request: &VisaDpsRequest) -> VisaDpsResponse {
 
     if request.amount < hundred {
         VisaDpsResponse {
+            simulated: true,
             status: "approved".into(),
             auth_id: Some(format!("AUTH-{}", uuid::Uuid::new_v4().as_simple())),
             response_code: Some("00".into()),
         }
     } else if request.amount < five_thousand {
         VisaDpsResponse {
+            simulated: true,
             status: "stip_required".into(),
             auth_id: None,
             response_code: Some("STIP".into()),
         }
     } else {
         VisaDpsResponse {
+            simulated: true,
             status: "declined".into(),
             auth_id: None,
             response_code: Some("05".into()),
@@ -116,15 +133,25 @@ impl VisaDpsSyncDirection {
 }
 
 /// Push card data from Payments to Visa DPS.
-/// Stub - would call DPS `PUT /cards/{card_id}` with the card record.
+/// Push a card record to Visa DPS.
+///
+/// **Not implemented, and refuses.** Reporting success without contacting DPS
+/// would leave the issuer and the scheme disagreeing about a live card - a
+/// card that exists at the bank but not at the scheme, or the reverse.
 pub async fn sync_card_to_dps(_pool: &sqlx::PgPool, _card_id: uuid::Uuid) -> Result<(), String> {
-    Ok(())
+    Err("cannot sync a card to Visa DPS: no DPS connectivity is configured, so the scheme \
+         has not been updated"
+        .into())
 }
 
 /// Pull card data from Visa DPS into Payments.
-/// Stub - would call DPS `GET /cards/{card_id}` and update the local record.
+///
+/// **Not implemented, and refuses.** A no-op "refresh" would leave the local
+/// record silently stale while reporting a successful sync.
 pub async fn sync_card_from_dps(_pool: &sqlx::PgPool, _card_id: uuid::Uuid) -> Result<(), String> {
-    Ok(())
+    Err("cannot refresh a card from Visa DPS: no DPS connectivity is configured, so the \
+         local record has not been reconciled"
+        .into())
 }
 
 // ── Story - AP Balance Files ───────────────────────────────────
@@ -148,16 +175,17 @@ pub struct ApBalanceFile {
 }
 
 /// Upload an AP balance file.
-/// Stub - would persist the file to storage and record it in the DB. Returns
-/// a new file id (uses the one on the file if non-nil, otherwise generates).
+///
+/// **Not implemented, and refuses.** Returning a generated file id made the
+/// caller believe an end-of-day balance file had been stored when nothing was
+/// written - reconciliation would then run against a file that does not exist.
 pub async fn upload_ap_balance_file(
     _pool: &sqlx::PgPool,
-    mut file: ApBalanceFile,
+    _file: ApBalanceFile,
 ) -> Result<uuid::Uuid, String> {
-    if file.file_id == uuid::Uuid::nil() {
-        file.file_id = uuid::Uuid::new_v4();
-    }
-    Ok(file.file_id)
+    Err("cannot upload an AP balance file: no storage or DPS connectivity is configured, \
+         so the file has not been stored"
+        .into())
 }
 
 #[cfg(test)]
