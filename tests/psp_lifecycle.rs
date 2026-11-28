@@ -64,7 +64,10 @@ fn an_unknown_state_string_is_refused() {
 #[test]
 fn completed_and_cancelled_are_terminal() {
     for state in ALL_STATES {
-        let expected = matches!(state, InstructionState::Completed | InstructionState::Cancelled);
+        let expected = matches!(
+            state,
+            InstructionState::Completed | InstructionState::Cancelled
+        );
         assert_eq!(
             state.is_terminal(),
             expected,
@@ -115,7 +118,9 @@ fn any_live_state_can_be_cancelled() {
         InstructionState::Failed,
     ] {
         assert!(
-            state.validate_transition(InstructionState::Cancelled).is_ok(),
+            state
+                .validate_transition(InstructionState::Cancelled)
+                .is_ok(),
             "{state:?} must be cancellable"
         );
     }
@@ -234,7 +239,8 @@ fn a_version_status_serialises_as_snake_case() {
     for status in ALL_VERSION_STATUSES {
         let json = serde_json::to_value(status).expect("serialise");
         assert_eq!(
-            json, status.as_str(),
+            json,
+            status.as_str(),
             "the serialised form must equal as_str()"
         );
     }
@@ -247,7 +253,10 @@ fn the_same_name_always_derives_the_same_key() {
     // Derived, not random: a retry from a different process must collide.
     let first = derive_idempotency_key("instruction:12345");
     let second = derive_idempotency_key("instruction:12345");
-    assert_eq!(first, second, "the key must be a pure function of its input");
+    assert_eq!(
+        first, second,
+        "the key must be a pure function of its input"
+    );
 }
 
 #[test]

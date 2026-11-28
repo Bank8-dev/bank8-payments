@@ -210,7 +210,10 @@ fn a_short_value_is_fully_masked() {
 #[test]
 fn exactly_seven_digits_reveal_four() {
     let masked = CardEncryption::mask_pan("1234567");
-    assert_eq!(masked, "***4567", "seven digits is the first maskable length");
+    assert_eq!(
+        masked, "***4567",
+        "seven digits is the first maskable length"
+    );
 }
 
 #[test]

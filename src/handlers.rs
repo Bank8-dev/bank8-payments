@@ -2822,16 +2822,16 @@ pub async fn execute_step(
                         .map(|r| submit_response(&r))
                         .unwrap_or_else(submit_failure),
                 ),
-                ("b8", "direct_debit_outbound") => Ok(
-                    crate::b8_flows::process_b8_direct_debit_outbound(
+                ("b8", "direct_debit_outbound") => {
+                    Ok(crate::b8_flows::process_b8_direct_debit_outbound(
                         &state.pool,
                         a.env_id(),
                         &req.input,
                     )
                     .await
                     .map(|r| submit_response(&r))
-                    .unwrap_or_else(submit_failure),
-                ),
+                    .unwrap_or_else(submit_failure))
+                }
                 ("b8", "direct_debit_inbound") => Ok(
                     crate::b8_flows::process_b8_direct_debit_inbound(&state.pool, &req.input)
                         .await
@@ -6432,12 +6432,11 @@ pub async fn core_routing(
         sentin8::shield::EvalTarget::new("bank8:payments:cores:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("db: {e}"),
-        )
-    })?;
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
     set_tenant_context(&mut conn, a.env_id()).await;
 
     // The active version of any core that has a postings integration wins.
@@ -6457,12 +6456,7 @@ pub async fn core_routing(
     .bind(a.env_id())
     .fetch_optional(&mut *conn)
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("db: {e}"),
-        )
-    })?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db: {e}")))?;
 
     Ok(Json(match row {
         Some(row) => CoreRoutingDecision {
@@ -6616,9 +6610,7 @@ pub async fn forward_posting(
                 outcome: "local".into(),
                 executor: "bank8-ledger".into(),
                 core_reference: None,
-                message: Some(
-                    "no external core is configured; post through /v1/postings".into(),
-                ),
+                message: Some("no external core is configured; post through /v1/postings".into()),
                 attempts: 0,
                 needs_reconciliation: false,
             }))

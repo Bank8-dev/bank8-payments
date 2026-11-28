@@ -211,13 +211,12 @@ async fn forwarding_evidence_is_tenant_isolated() {
     }
 
     let mut probe = with_context(&pool, other).await;
-    let visible = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM core_forwards WHERE env_id = $1",
-    )
-    .bind(env)
-    .fetch_one(&mut *probe)
-    .await
-    .expect("count");
+    let visible =
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM core_forwards WHERE env_id = $1")
+            .bind(env)
+            .fetch_one(&mut *probe)
+            .await
+            .expect("count");
     let _ = probe.rollback().await;
 
     assert_eq!(

@@ -149,7 +149,16 @@ async fn a_live_mandate_resolves() {
         return;
     };
     let env_id = Uuid::new_v4();
-    seed_mandate(&pool, env_id, "MNDT-LIVE", "active", Some("500.00"), "EUR", None).await;
+    seed_mandate(
+        &pool,
+        env_id,
+        "MNDT-LIVE",
+        "active",
+        Some("500.00"),
+        "EUR",
+        None,
+    )
+    .await;
 
     let found = resolve(&pool, env_id, "MNDT-LIVE").await;
     assert!(found.is_some(), "a live mandate must resolve");
@@ -169,7 +178,9 @@ async fn an_unknown_mandate_does_not_resolve() {
     seed_mandate(&pool, env_id, "MNDT-REAL", "active", None, "EUR", None).await;
 
     assert!(
-        resolve(&pool, env_id, "MNDT-DOES-NOT-EXIST").await.is_none(),
+        resolve(&pool, env_id, "MNDT-DOES-NOT-EXIST")
+            .await
+            .is_none(),
         "an unknown mandate reference must not authorise a collection"
     );
 }

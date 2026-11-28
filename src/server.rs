@@ -281,10 +281,10 @@ pub fn routes(
             "/v1/cores",
             post(handlers::create_core).get(handlers::list_cores),
         )
-        .route(
-            "/v1/cores/routing", get(crate::handlers::core_routing))
+        .route("/v1/cores/routing", get(crate::handlers::core_routing))
         .route("/v1/cores/forward", post(crate::handlers::forward_posting))
-        .route("/v1/cores/{id}",
+        .route(
+            "/v1/cores/{id}",
             get(handlers::get_core)
                 .patch(handlers::update_core)
                 .delete(handlers::delete_core),

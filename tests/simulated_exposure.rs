@@ -132,10 +132,7 @@ fn the_direct_debit_flow_is_not_simulated() {
         "the direct-debit mandate resolution must not be a stub"
     );
     let router = read(&src_dir().join("server.rs"));
-    assert!(
-        router.len() > 0,
-        "router must exist"
-    );
+    assert!(router.len() > 0, "router must exist");
     let handlers = read(&src_dir().join("handlers.rs"));
     assert!(
         handlers.contains("process_b8_direct_debit_outbound"),

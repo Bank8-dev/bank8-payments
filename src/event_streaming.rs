@@ -308,9 +308,11 @@ pub fn consumer_group_name(tenant_id: &str, group: &str) -> String {
 /// bypass for anyone who can reach a route using it, so it is removed rather
 /// than left as a trap. Callers must use the platform verifier.
 pub fn validate_sentin8_bus_jwt(_token: &str) -> Result<(), String> {
-    Err("Bus JWTs must be verified by Sentin8:Auth (sentin8::auth::client::verify_bearer_token); \
+    Err(
+        "Bus JWTs must be verified by Sentin8:Auth (sentin8::auth::client::verify_bearer_token); \
          this service does not validate tokens locally"
-        .into())
+            .into(),
+    )
 }
 
 #[cfg(test)]
@@ -435,7 +437,13 @@ mod tests {
 
     #[test]
     fn every_token_shape_is_refused_because_validation_is_not_local() {
-        for token in ["", "   ", "not-a-jwt", "header.payload.signature", "a.b.c.d"] {
+        for token in [
+            "",
+            "   ",
+            "not-a-jwt",
+            "header.payload.signature",
+            "a.b.c.d",
+        ] {
             assert!(
                 validate_sentin8_bus_jwt(token).is_err(),
                 "token {token:?} must be refused: this service does not verify JWTs"

@@ -20,7 +20,6 @@
 /// prevent. Delete the flag only when the adapter talks to the real system.
 pub const SIMULATED: bool = true;
 
-
 use sentin8_func_sdk::client::{CallbackConfig, ExecuteRequest, FuncClient};
 
 /// Execute a rule function on Func Server over the certificate-presenting

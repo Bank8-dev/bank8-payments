@@ -24,8 +24,6 @@ mod auth;
 mod b8_flows;
 #[allow(dead_code)]
 mod calendars;
-#[allow(dead_code)]
-mod core_forward;
 mod cards;
 #[allow(dead_code)]
 mod clu;
@@ -33,6 +31,8 @@ mod clu;
 mod config;
 #[allow(dead_code)]
 mod config_packs;
+#[allow(dead_code)]
+mod core_forward;
 #[allow(dead_code)]
 mod cores;
 #[allow(dead_code)]

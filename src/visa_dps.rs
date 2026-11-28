@@ -19,7 +19,6 @@
 /// prevent. Delete the flag only when the adapter talks to the real system.
 pub const SIMULATED: bool = true;
 
-
 use serde::{Deserialize, Serialize};
 
 /// Visa DPS message type.
@@ -139,9 +138,11 @@ impl VisaDpsSyncDirection {
 /// would leave the issuer and the scheme disagreeing about a live card - a
 /// card that exists at the bank but not at the scheme, or the reverse.
 pub async fn sync_card_to_dps(_pool: &sqlx::PgPool, _card_id: uuid::Uuid) -> Result<(), String> {
-    Err("cannot sync a card to Visa DPS: no DPS connectivity is configured, so the scheme \
+    Err(
+        "cannot sync a card to Visa DPS: no DPS connectivity is configured, so the scheme \
          has not been updated"
-        .into())
+            .into(),
+    )
 }
 
 /// Pull card data from Visa DPS into Payments.
@@ -149,9 +150,11 @@ pub async fn sync_card_to_dps(_pool: &sqlx::PgPool, _card_id: uuid::Uuid) -> Res
 /// **Not implemented, and refuses.** A no-op "refresh" would leave the local
 /// record silently stale while reporting a successful sync.
 pub async fn sync_card_from_dps(_pool: &sqlx::PgPool, _card_id: uuid::Uuid) -> Result<(), String> {
-    Err("cannot refresh a card from Visa DPS: no DPS connectivity is configured, so the \
+    Err(
+        "cannot refresh a card from Visa DPS: no DPS connectivity is configured, so the \
          local record has not been reconciled"
-        .into())
+            .into(),
+    )
 }
 
 // ── Story - AP Balance Files ───────────────────────────────────
@@ -183,9 +186,11 @@ pub async fn upload_ap_balance_file(
     _pool: &sqlx::PgPool,
     _file: ApBalanceFile,
 ) -> Result<uuid::Uuid, String> {
-    Err("cannot upload an AP balance file: no storage or DPS connectivity is configured, \
+    Err(
+        "cannot upload an AP balance file: no storage or DPS connectivity is configured, \
          so the file has not been stored"
-        .into())
+            .into(),
+    )
 }
 
 #[cfg(test)]

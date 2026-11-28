@@ -471,10 +471,9 @@ const RELATIONS: &[RelationDecl] = &[];
 
 const SQL_1_INIT: &str = include_str!("../sql/init.sql");
 
-
 /// Print the registration JSON to stdout.
 pub fn print(section: Option<String>) -> anyhow::Result<()> {
-        // The utoipa dump lives OUTSIDE this file (OPENAPI_DUMP static in
+    // The utoipa dump lives OUTSIDE this file (OPENAPI_DUMP static in
     // main.rs/lib.rs): test harnesses embedding this file via #[path] carry
     // neither the static nor the openapi module and never print a spec.
     #[cfg(not(test))]

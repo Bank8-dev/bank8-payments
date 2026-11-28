@@ -20,7 +20,6 @@
 /// prevent. Delete the flag only when the adapter talks to the real system.
 pub const SIMULATED: bool = true;
 
-
 use serde::{Deserialize, Serialize};
 
 // ── Configuration ──────────────────────────────────────────────────────

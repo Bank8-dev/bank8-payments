@@ -275,7 +275,8 @@ pub async fn resolve_mandate(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            "the collection carries no mandate reference (MndtId), so it is not authorised".to_string()
+            "the collection carries no mandate reference (MndtId), so it is not authorised"
+                .to_string()
         })?;
 
     let mut conn = pool.acquire().await.map_err(|e| format!("db: {e}"))?;

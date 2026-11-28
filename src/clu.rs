@@ -25,7 +25,6 @@
 /// prevent. Delete the flag only when the adapter talks to the real system.
 pub const SIMULATED: bool = true;
 
-
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -197,7 +196,6 @@ async fn import_config_pack_unimplemented(
     pool: &sqlx::PgPool,
     pack: &CluConfigPack,
 ) -> Result<Vec<String>, String> {
-
     let mut imported = Vec::with_capacity(pack.resources.len());
     for res in &pack.resources {
         // Idempotency: check if a record with this resource_id already exists

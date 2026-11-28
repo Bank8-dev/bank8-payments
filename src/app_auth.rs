@@ -122,9 +122,11 @@ pub fn exchange_code_for_session(
     _code: &str,
     _code_verifier: &str,
 ) -> Result<AppSession, String> {
-    Err("cannot exchange an authorization code: this service does not call the IdP token \
+    Err(
+        "cannot exchange an authorization code: this service does not call the IdP token \
          endpoint. Sessions are established by Sentin8:Auth."
-        .into())
+            .into(),
+    )
 }
 
 /// Renew an existing App session.
@@ -133,9 +135,11 @@ pub fn exchange_code_for_session(
 /// token to the IdP; extending a session locally would keep a revoked identity
 /// alive indefinitely. Sessions are renewed by Sentin8:Auth.
 pub fn renew_session(_session: &AppSession) -> Result<AppSession, String> {
-    Err("cannot renew a session locally: refresh happens at the IdP. Sessions are \
+    Err(
+        "cannot renew a session locally: refresh happens at the IdP. Sessions are \
          renewed by Sentin8:Auth."
-        .into())
+            .into(),
+    )
 }
 
 /// Minimal URL-component percent-encoder for the few characters we emit.
@@ -377,9 +381,11 @@ pub struct Sentin8TokenResponse {
 /// it into an authentication bypass. It is now removed, and this function
 /// exists only to fail closed if someone tries to use it.
 pub fn issue_sentin8_token(_request: &Sentin8TokenRequest) -> Result<Sentin8TokenResponse, String> {
-    Err("access tokens are issued by Sentin8:Auth via the client-credentials grant; \
+    Err(
+        "access tokens are issued by Sentin8:Auth via the client-credentials grant; \
          this service cannot mint tokens"
-        .into())
+            .into(),
+    )
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────

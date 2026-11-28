@@ -233,7 +233,7 @@ impl CardEncryption {
     /// rows that hold the same card. Decryption still works because the nonce
     /// travels with the payload.
     pub fn encrypt_pan(pan: &str, key: &[u8]) -> Result<String, String> {
-        use aes_gcm::aead::{Aead as _, KeyInit as _, OsRng, rand_core::RngCore as _};
+        use aes_gcm::aead::{rand_core::RngCore as _, Aead as _, KeyInit as _, OsRng};
         use aes_gcm::{Aes256Gcm, Key, Nonce};
 
         let key_bytes = Self::key_bytes(key)?;
@@ -1508,7 +1508,10 @@ mod tests {
         let pan = "4111111111111111";
         let enc = CardEncryption::encrypt_pan(pan, key).unwrap();
         assert_ne!(enc, pan, "the ciphertext must not contain the PAN");
-        assert!(!enc.contains("4111"), "no PAN fragment may leak into the payload");
+        assert!(
+            !enc.contains("4111"),
+            "no PAN fragment may leak into the payload"
+        );
         let dec = CardEncryption::decrypt_pan(&enc, key).unwrap();
         assert_eq!(dec, pan);
     }
@@ -1564,11 +1567,17 @@ mod tests {
 
     #[test]
     fn mask_pan_keeps_only_the_last_four() {
-        assert_eq!(CardEncryption::mask_pan("4111111111111111"), "************1111");
+        assert_eq!(
+            CardEncryption::mask_pan("4111111111111111"),
+            "************1111"
+        );
         // A short value is fully masked - four visible digits of a six-digit
         // number would reveal most of it.
         assert_eq!(CardEncryption::mask_pan("123456"), "******");
-        assert_eq!(CardEncryption::mask_pan("4111 1111 1111 1111"), "************1111");
+        assert_eq!(
+            CardEncryption::mask_pan("4111 1111 1111 1111"),
+            "************1111"
+        );
     }
 
     #[test]

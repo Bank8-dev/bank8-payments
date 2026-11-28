@@ -155,11 +155,12 @@ impl std::error::Error for ForwardError {}
 /// distinct sides - because a malformed movement must not reach a core where
 /// its rejection would be indistinguishable from a business decision.
 pub fn validate(posting: &ForwardPosting) -> Result<(), ForwardError> {
-    let amount = posting
-        .debit
-        .amount
-        .parse::<Decimal>()
-        .map_err(|_| ForwardError::InvalidInstruction(format!("amount {:?} is not a decimal", posting.debit.amount)))?;
+    let amount = posting.debit.amount.parse::<Decimal>().map_err(|_| {
+        ForwardError::InvalidInstruction(format!(
+            "amount {:?} is not a decimal",
+            posting.debit.amount
+        ))
+    })?;
     if amount <= Decimal::ZERO {
         return Err(ForwardError::InvalidInstruction(format!(
             "amount must be positive, got {amount}"
@@ -424,7 +425,11 @@ mod tests {
     #[test]
     fn a_configured_core_without_an_endpoint_fails_closed() {
         // Booking locally here would post against a book the core holds.
-        for config in [None, Some(serde_json::json!({})), Some(serde_json::json!({ "base_url": "  " }))] {
+        for config in [
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({ "base_url": "  " })),
+        ] {
             let result = endpoint_for("external-core", Some("int-1"), config.as_ref());
             assert!(
                 matches!(result, Err(ForwardError::NoEndpoint { .. })),
