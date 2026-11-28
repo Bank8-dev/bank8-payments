@@ -991,3 +991,37 @@ BEGIN
         GRANT SELECT, INSERT ON payments.core_forwards TO bank8_payments_service;
     END IF;
 END $$;
+
+-- ── rule_set_rules: tenant scoping (security fix) ─────────────────────────
+--
+-- This join table was created without `env_id` and without `enable_rls`, while
+-- all three of its siblings (`rule_sets`, `rule_set_versions`, `rules`) have
+-- both. The consequence: once a bank creates a rule set, its rule-to-set
+-- membership rows carried no tenant column and no policy, so any tenant of the
+-- payments service could read them.
+--
+-- `env_id` is derived from the parent rule set rather than added as a client
+-- input: the membership of a rule set is not independently scoped, it inherits
+-- the scope of the set it belongs to. Backfilling from `rule_sets` keeps that
+-- true for rows that already exist.
+
+ALTER TABLE payments.rule_set_rules
+    ADD COLUMN IF NOT EXISTS env_id UUID;
+
+UPDATE payments.rule_set_rules rsr
+   SET env_id = rs.env_id
+  FROM payments.rule_sets rs
+ WHERE rsr.rule_set_id = rs.id
+   AND rsr.env_id IS NULL;
+
+-- A membership row whose parent set is gone is orphaned data, not scoped data;
+-- delete it rather than leave an unscopable row that no policy can admit.
+DELETE FROM payments.rule_set_rules WHERE env_id IS NULL;
+
+ALTER TABLE payments.rule_set_rules
+    ALTER COLUMN env_id SET NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_payments_rule_set_rules_env
+    ON payments.rule_set_rules (env_id, rule_set_id);
+
+SELECT payments.enable_rls('payments.rule_set_rules');

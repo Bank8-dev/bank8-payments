@@ -1422,15 +1422,28 @@ pub async fn create_rule_set(
     // Add rules to the rule set.
     if let Some(rule_ids) = req.rule_ids {
         for (i, rule_id) in rule_ids.iter().enumerate() {
+            // `env_id` is inherited from the parent set, never taken from the
+            // client: membership is not independently scoped.
+            //
+            // The failure is propagated rather than discarded. Previously this
+            // was `.ok()`, so a rule set could be created with none of its
+            // rules attached - and the caller was told it succeeded.
             sqlx::query(
-                "INSERT INTO rule_set_rules (rule_set_id, rule_id, sort_order) VALUES ($1, $2, $3)",
+                "INSERT INTO rule_set_rules (env_id, rule_set_id, rule_id, sort_order)
+                 VALUES ($1, $2, $3, $4)",
             )
+            .bind(a.env_id())
             .bind(rule_set_id)
             .bind(rule_id)
             .bind(i as i32)
             .execute(&mut *conn)
             .await
-            .ok();
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("attach rule {rule_id} to rule set {rule_set_id}: {e}"),
+                )
+            })?;
         }
         // Create a version with these rule IDs.
         let _ = sqlx::query(
