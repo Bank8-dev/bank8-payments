@@ -174,13 +174,12 @@ async fn membership_is_not_visible_across_tenants() {
     };
 
     let mut probe = with_context(&pool, other).await;
-    let foreign_count = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM rule_set_rules WHERE rule_set_id = $1",
-    )
-    .bind(foreign)
-    .fetch_one(&mut *probe)
-    .await
-    .expect("foreign count");
+    let foreign_count =
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM rule_set_rules WHERE rule_set_id = $1")
+            .bind(foreign)
+            .fetch_one(&mut *probe)
+            .await
+            .expect("foreign count");
     let _ = probe.rollback().await;
 
     assert_eq!(own, 1, "the owning tenant sees its membership");
