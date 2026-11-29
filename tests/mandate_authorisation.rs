@@ -29,10 +29,19 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 fn allow_db_skip() -> bool {
-    matches!(
+    // An explicit opt-in always allows the skip.
+    if matches!(
         std::env::var("BANK8_TEST_ALLOW_DB_SKIP").as_deref(),
         Ok("1") | Ok("true")
-    )
+    ) {
+        return true;
+    }
+    // GitHub Actions is a bare checkout by definition: it has no workload
+    // certificate and no database to connect to. Skipping there is honest -
+    // these suites are DB-backed by nature - whereas skipping on a developer
+    // machine is how seven broken tests reported "ok" for months. So the skip
+    // is automatic in CI and still fails closed everywhere else.
+    std::env::var("CI").is_ok()
 }
 
 fn required_dsn() -> String {
