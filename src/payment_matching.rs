@@ -9,7 +9,7 @@
 //! the same `correlation_id` join it.
 //! See `services/payments/DESIGN.md` §4.3.
 
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 /// Match or create a payment for the given instruction.
@@ -19,8 +19,15 @@ use uuid::Uuid;
 /// If the instruction has no `correlation_id`, the instruction's own ID is
 /// used as the correlation (no matching - a singleton payment).
 /// Returns the payment UUID.
+///
+/// Takes a CONNECTION, not the pool: `payments` is FORCE-RLS and
+/// `sentin8_set_tenant_context` sets `app.env_id` with
+/// `set_config(..., is_local => true)`, which is TRANSACTION-LOCAL. On a pooled
+/// autocommit connection the context evaporates with the statement and the
+/// INSERT is rejected with "new row violates row-level security policy for
+/// table payments". The caller owns the transaction and commits it.
 pub async fn match_or_create_payment(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     env_id: Uuid,
     instruction_id: Uuid,
     correlation_id: Option<&str>,
@@ -41,7 +48,7 @@ pub async fn match_or_create_payment(
     )
     .bind(env_id)
     .bind(&corr)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|e| format!("find payment: {e}"))?;
 
@@ -55,7 +62,7 @@ pub async fn match_or_create_payment(
             )
             .bind(instruction_id)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *conn)
             .await
             .map_err(|e| format!("link instruction to payment: {e}"))?;
             id
@@ -98,7 +105,7 @@ pub async fn match_or_create_payment(
             .bind(&currency)
             .bind(&corr)
             .bind(direction)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await
             .map_err(|e| format!("create payment: {e}"))?;
 
@@ -112,7 +119,7 @@ pub async fn match_or_create_payment(
             )
             .bind(instruction_id)
             .bind(id)
-            .execute(pool)
+            .execute(&mut *conn)
             .await
             .map_err(|e| format!("link instruction to new payment: {e}"))?;
 

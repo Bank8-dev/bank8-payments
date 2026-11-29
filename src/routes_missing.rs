@@ -68,11 +68,12 @@ pub async fn activate_card(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
-    crate::cards::activate_card(&state.pool, id)
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
+    crate::cards::activate_card(&mut *conn, a.env_id(), id)
         .await
         .map_err(map_card_err)?;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(CardLifecycleAck {
         id,
         status: "active".into(),
@@ -105,11 +106,12 @@ pub async fn freeze_card(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
-    crate::cards::freeze_card(&state.pool, id)
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
+    crate::cards::freeze_card(&mut *conn, a.env_id(), id)
         .await
         .map_err(map_card_err)?;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(CardLifecycleAck {
         id,
         status: "suspended".into(),
@@ -142,11 +144,12 @@ pub async fn unfreeze_card(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
-    crate::cards::unfreeze_card(&state.pool, id)
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
+    crate::cards::unfreeze_card(&mut *conn, a.env_id(), id)
         .await
         .map_err(map_card_err)?;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(CardLifecycleAck {
         id,
         status: "active".into(),
@@ -186,9 +189,9 @@ pub async fn replace_card(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
-    let new_id = crate::cards::replace_card(&state.pool, id, &req.new_pan)
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
+    let new_id = crate::cards::replace_card(&mut *conn, id, &req.new_pan)
         .await
         .map_err(map_card_err)?;
     let _ = event_streaming::emit_event_tx(
@@ -205,6 +208,7 @@ pub async fn replace_card(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(CardReplaceAck {
         id: new_id,
         replaces: id,
@@ -244,8 +248,8 @@ pub async fn list_card_tokens(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let tokens = crate::cards::list_card_tokens(&state.pool, q.card_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -347,8 +351,8 @@ pub async fn get_3ds_records(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, card_id, transaction_id, authentication_status,
                   challenge_method, created_at
@@ -404,8 +408,8 @@ pub async fn submit_file(
         sentin8::shield::EvalTarget::new("bank8:payments:files:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     // Debatch is a per-file Flow workflow (design §10): the file
     // row moves to `processing`, the workflow's debatch step chunks the
     // Storage object and creates instruction batches, and the final step
@@ -472,8 +476,8 @@ pub async fn list_instruction_batches(
         sentin8::shield::EvalTarget::new("bank8:payments:files:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, instruction_file_id, name, instruction_ids, status, created_at
              FROM instruction_batches
@@ -523,8 +527,8 @@ pub async fn get_logic(
         sentin8::shield::EvalTarget::new("bank8:payments:logics:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         "SELECT id, name, version, steps, status, created_at FROM logics WHERE id = $1",
     )
@@ -600,8 +604,8 @@ pub async fn list_tasks(
         sentin8::shield::EvalTarget::new("bank8:payments:tasks:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let sql = format!(
         "SELECT {TASK_COLUMNS} FROM tasks WHERE ($1::text IS NULL OR status = $1) ORDER BY created_at DESC LIMIT 100"
     );
@@ -639,8 +643,8 @@ pub async fn get_task(
         sentin8::shield::EvalTarget::new("bank8:payments:tasks:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = $1");
     let row = sqlx::query(&sql)
         .bind(id)
@@ -682,8 +686,8 @@ pub async fn claim_task(
         sentin8::shield::EvalTarget::new("bank8:payments:tasks:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     crate::manual_decisions::claim_task(&state.pool, id, &req.assignee_id)
         .await
         .map_err(|e| (StatusCode::CONFLICT, e))?;
@@ -728,8 +732,8 @@ pub async fn approve_task(
         sentin8::shield::EvalTarget::new("bank8:payments:tasks:approve"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     crate::manual_decisions::approve_task(&state.pool, id, &req.reviewer_id)
         .await
         .map_err(|e| (StatusCode::CONFLICT, e))?;
@@ -769,8 +773,8 @@ pub async fn reject_task(
         sentin8::shield::EvalTarget::new("bank8:payments:tasks:approve"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     crate::manual_decisions::reject_task(&state.pool, id, &req.reviewer_id)
         .await
         .map_err(|e| (StatusCode::CONFLICT, e))?;
@@ -834,8 +838,8 @@ pub async fn query_aggregations(
         sentin8::shield::EvalTarget::new("bank8:payments:dashboards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
 
     // Whitelist identifiers - the aggregation target is interpolated into
     // SQL, so only known-safe values are accepted.

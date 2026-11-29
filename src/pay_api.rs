@@ -235,8 +235,8 @@ pub async fn integration_callback(
         sentin8::shield::EvalTarget::new("bank8:payments:integrations:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
 
     // Find the waiting instruction carrying this callback token.
     let waiting: Option<Uuid> = sqlx::query_scalar(
@@ -286,6 +286,7 @@ pub async fn integration_callback(
     )
     .await;
 
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({
         "instruction_id": instruction_id,
         "state": "processing",
@@ -332,8 +333,8 @@ pub async fn process_instruction(
         sentin8::shield::EvalTarget::new("bank8:payments:instructions:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let exists: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM instructions WHERE id = $1 AND env_id = $2")
             .bind(id)
@@ -346,6 +347,7 @@ pub async fn process_instruction(
     }
     crate::state_machine::transition(
         &state.pool,
+        a.env_id(),
         id,
         crate::state_machine::InstructionState::Processing,
     )
@@ -365,6 +367,7 @@ pub async fn process_instruction(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "id": id, "state": "processing" })))
 }
 
@@ -409,8 +412,8 @@ pub async fn update_instruction(
         sentin8::shield::EvalTarget::new("bank8:payments:instructions:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     if let Some(state_name) = &req.state {
         let target = match state_name.as_str() {
             "cancelled" => crate::state_machine::InstructionState::Cancelled,
@@ -427,6 +430,7 @@ pub async fn update_instruction(
         };
         crate::state_machine::transition_with_audit(
             &state.pool,
+            a.env_id(),
             id,
             target,
             Some(&a.subject()),
@@ -483,6 +487,7 @@ pub async fn update_instruction(
         }
         return Ok(Json(meta));
     }
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(resp))
 }
 
@@ -519,8 +524,8 @@ pub async fn bulk_retry_instructions(
         sentin8::shield::EvalTarget::new("bank8:payments:instructions:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let ids: Vec<Uuid> = if req.instruction_ids.is_empty() {
         sqlx::query_scalar(
             "SELECT id FROM instructions WHERE env_id = $1 AND state = 'failed' ORDER BY created_at LIMIT 100",
@@ -536,6 +541,7 @@ pub async fn bulk_retry_instructions(
     for id in &ids {
         let r = crate::state_machine::transition(
             &state.pool,
+            a.env_id(),
             *id,
             crate::state_machine::InstructionState::Pending,
         )
@@ -563,6 +569,7 @@ pub async fn bulk_retry_instructions(
         .iter()
         .filter(|r| r.get("retried").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "attempted": ids.len(), "retried": retried, "results": results }),
     ))
@@ -632,8 +639,8 @@ pub async fn create_payee(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"INSERT INTO payees (env_id, name, payee_type, status, account_identifier, metadata)
            VALUES ($1, $2, $3, 'active', $4, $5)
@@ -662,6 +669,7 @@ pub async fn create_payee(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(row_to_payee(&row)))
 }
 
@@ -697,8 +705,8 @@ pub async fn list_payees(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, name, payee_type, status, account_identifier, metadata, created_at
              FROM payees
@@ -740,8 +748,8 @@ pub async fn get_payee(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"SELECT id, name, payee_type, status, account_identifier, metadata, created_at
              FROM payees WHERE id = $1 AND env_id = $2"#,
@@ -793,8 +801,8 @@ pub async fn update_payee(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"UPDATE payees SET
                name = COALESCE($2, name),
@@ -829,6 +837,7 @@ pub async fn update_payee(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(row_to_payee(&row)))
 }
 
@@ -857,8 +866,8 @@ pub async fn search_payees(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let name_filter = body.get("name").and_then(|v| v.as_str());
     let status_filter = body.get("status").and_then(|v| v.as_str());
     let rows = sqlx::query(
@@ -929,8 +938,8 @@ async fn retry_version(
     version_id: Uuid,
     resource: ResourceType,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, env_id).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, env_id).await;
     let sql = format!(
         "UPDATE {table} SET status = 'active', updated_at = now() WHERE id = $1 AND env_id = $2"
     );
@@ -991,8 +1000,8 @@ pub async fn create_rule_version(
         sentin8::shield::EvalTarget::new("bank8:payments:rules:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let v = insert_version(
         &mut conn,
         a.env_id(),
@@ -1016,6 +1025,7 @@ pub async fn create_rule_version(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(v))
 }
 
@@ -1044,8 +1054,8 @@ pub async fn list_rule_versions(
         sentin8::shield::EvalTarget::new("bank8:payments:rules:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, rule_id AS parent_id, version, status, created_at
              FROM rule_versions
@@ -1125,8 +1135,8 @@ pub async fn create_rule_set_version(
         sentin8::shield::EvalTarget::new("bank8:payments:rules:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let v = insert_version(
         &mut conn,
         a.env_id(),
@@ -1150,6 +1160,7 @@ pub async fn create_rule_set_version(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(v))
 }
 
@@ -1184,8 +1195,8 @@ pub async fn list_rule_set_versions(
         sentin8::shield::EvalTarget::new("bank8:payments:rules:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, rule_set_id AS parent_id, version, status, created_at
              FROM rule_set_versions
@@ -1223,8 +1234,8 @@ pub async fn list_parameter_values(
         sentin8::shield::EvalTarget::new("bank8:payments:parameters:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, parameter_id, value, created_at FROM parameter_values
             WHERE env_id = $1 ORDER BY created_at DESC LIMIT 200"#,
@@ -1284,8 +1295,8 @@ pub async fn create_parameter_value(
         sentin8::shield::EvalTarget::new("bank8:payments:parameters:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"INSERT INTO parameter_values (env_id, parameter_id, value)
            VALUES ($1, $2, $3)
@@ -1312,6 +1323,7 @@ pub async fn create_parameter_value(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(ParameterValueResponse {
         id: value_id,
         parameter_id: row.get("parameter_id"),
@@ -1355,8 +1367,8 @@ pub async fn put_parameter_value(
         sentin8::shield::EvalTarget::new("bank8:payments:parameters:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let (sql, unset, value) = match req.value {
         Some(v) => (
             "UPDATE parameter_values SET value = $2, updated_at = now() WHERE id = $1 AND env_id = $3".to_string(),
@@ -1402,6 +1414,7 @@ pub async fn put_parameter_value(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "id": id, "unset": unset })))
 }
 
@@ -1429,8 +1442,8 @@ pub async fn list_integration_versions(
         sentin8::shield::EvalTarget::new("bank8:payments:integrations:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, integration_id AS parent_id, version, status, created_at
              FROM integration_versions
@@ -1477,8 +1490,8 @@ pub async fn create_integration_version(
         sentin8::shield::EvalTarget::new("bank8:payments:integrations:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let v = insert_version(
         &mut conn,
         a.env_id(),
@@ -1502,6 +1515,7 @@ pub async fn create_integration_version(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(v))
 }
 
@@ -1569,8 +1583,8 @@ pub async fn create_core_version(
         sentin8::shield::EvalTarget::new("bank8:payments:cores:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let v = insert_version(
         &mut conn,
         a.env_id(),
@@ -1594,6 +1608,7 @@ pub async fn create_core_version(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(v))
 }
 
@@ -1628,8 +1643,8 @@ pub async fn list_core_versions(
         sentin8::shield::EvalTarget::new("bank8:payments:cores:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, core_id AS parent_id, version, status, created_at
              FROM core_versions
@@ -1668,8 +1683,8 @@ pub async fn list_membership_directory_versions(
         sentin8::shield::EvalTarget::new("bank8:payments:membership-directories:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, directory_id AS parent_id, version, status, created_at
              FROM membership_directory_versions
@@ -1716,8 +1731,8 @@ pub async fn create_membership_directory_version(
         sentin8::shield::EvalTarget::new("bank8:payments:membership-directories:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let v = insert_version(
         &mut conn,
         a.env_id(),
@@ -1758,8 +1773,8 @@ pub async fn search_membership_directory_records(
         sentin8::shield::EvalTarget::new("bank8:payments:membership-directories:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let bic = body.get("bic").and_then(|v| v.as_str());
     let country = body.get("country").and_then(|v| v.as_str());
     // Directory records live inside the directory resource (`records` JSONB).
@@ -1813,8 +1828,8 @@ pub async fn list_specification_versions(
         sentin8::shield::EvalTarget::new("bank8:payments:files:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, specification_id AS parent_id, version, status, created_at
              FROM instruction_file_specification_versions
@@ -1865,8 +1880,8 @@ pub async fn create_specification_version(
         sentin8::shield::EvalTarget::new("bank8:payments:files:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let v = insert_version(
         &mut conn,
         a.env_id(),
@@ -1992,8 +2007,8 @@ pub async fn list_app_template_versions(
         sentin8::shield::EvalTarget::new("bank8:payments:templates:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, template_id AS parent_id, version, status, created_at
              FROM template_versions
@@ -2040,8 +2055,8 @@ pub async fn create_app_template_version(
         sentin8::shield::EvalTarget::new("bank8:payments:templates:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let v = insert_version(
         &mut conn,
         a.env_id(),
@@ -2128,8 +2143,8 @@ pub async fn create_template_preset(
         sentin8::shield::EvalTarget::new("bank8:payments:templates:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"INSERT INTO template_presets (env_id, template_id, name, preset_values)
            VALUES ($1, $2, $3, $4)
@@ -2142,6 +2157,7 @@ pub async fn create_template_preset(
     .fetch_one(&mut *conn)
     .await
     .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(TemplatePresetResponse {
         id: row.get("id"),
         template_id: row.get("template_id"),
@@ -2176,8 +2192,8 @@ pub async fn list_template_presets(
         sentin8::shield::EvalTarget::new("bank8:payments:templates:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, template_id, name, preset_values, created_at
              FROM template_presets
@@ -2228,8 +2244,8 @@ pub async fn delete_template_preset(
         sentin8::shield::EvalTarget::new("bank8:payments:templates:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let deleted = sqlx::query("DELETE FROM template_presets WHERE id = $1 AND env_id = $2")
         .bind(id)
         .bind(a.env_id())
@@ -2243,6 +2259,7 @@ pub async fn delete_template_preset(
             format!("template preset {id} not found"),
         ));
     }
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "id": id, "deleted": true })))
 }
 
@@ -2270,8 +2287,8 @@ pub async fn list_app_dashboard_versions(
         sentin8::shield::EvalTarget::new("bank8:payments:dashboards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, dashboard_id AS parent_id, version, status, created_at
              FROM dashboard_versions
@@ -2318,8 +2335,8 @@ pub async fn create_app_dashboard_version(
         sentin8::shield::EvalTarget::new("bank8:payments:dashboards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let v = insert_version(
         &mut conn,
         a.env_id(),
@@ -2461,8 +2478,8 @@ pub async fn get_card_details(
         sentin8::shield::EvalTarget::new("bank8:payments:issuance:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"SELECT encrypted_pan, encrypted_cvv, key_id, pan_last_digits, expiry_date
              FROM cards WHERE id = $1 AND env_id = $2"#,
@@ -2513,8 +2530,8 @@ pub async fn get_card_pin(
         sentin8::shield::EvalTarget::new("bank8:payments:issuance:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(r#"SELECT pin_hash, key_id FROM cards WHERE id = $1 AND env_id = $2"#)
         .bind(id)
         .bind(a.env_id())
@@ -2559,8 +2576,8 @@ pub async fn update_card_pin(
         sentin8::shield::EvalTarget::new("bank8:payments:issuance:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let updated = sqlx::query("UPDATE cards SET pin_hash = $2, pin_attempts = 0, updated_at = now() WHERE id = $1 AND env_id = $3")
         .bind(id).bind(&req.new_pin_hash).bind(a.env_id())
         .execute(&mut *conn)
@@ -2584,6 +2601,7 @@ pub async fn update_card_pin(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "card_id": id, "pin_updated": true }),
     ))
@@ -2621,8 +2639,8 @@ pub async fn reset_pin_attempts(
         sentin8::shield::EvalTarget::new("bank8:payments:issuance:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let updated = sqlx::query(
         "UPDATE cards SET pin_attempts = 0, updated_at = now() WHERE id = $1 AND env_id = $2",
     )
@@ -2635,6 +2653,7 @@ pub async fn reset_pin_attempts(
     if updated == 0 {
         return Err((StatusCode::NOT_FOUND, format!("card {id} not found")));
     }
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "card_id": id, "pin_attempts": 0 }),
     ))
@@ -2667,8 +2686,8 @@ pub async fn reset_card_lvt(
         sentin8::shield::EvalTarget::new("bank8:payments:issuance:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let updated = sqlx::query(
         "UPDATE cards SET lvt_counter = 0, lvt_accumulator = 0, updated_at = now() WHERE id = $1 AND env_id = $2",
     )
@@ -2694,6 +2713,7 @@ pub async fn reset_card_lvt(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "card_id": id, "lvt_reset": true }),
     ))
@@ -2800,8 +2820,8 @@ pub async fn create_card_order(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let card_exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cards WHERE id = $1 AND env_id = $2)")
             .bind(req.card_id)
@@ -2841,6 +2861,7 @@ pub async fn create_card_order(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(CardOrderResponse {
         id: order_id,
         card_id: row.get("card_id"),
@@ -2874,8 +2895,8 @@ pub async fn list_card_orders(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, card_id, status, shipping_address, created_at
              FROM card_orders WHERE env_id = $1 ORDER BY created_at DESC LIMIT 200"#,
@@ -2989,8 +3010,8 @@ pub async fn list_card_order_batches(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, order_count, status, created_at
              FROM card_order_batches WHERE env_id = $1 ORDER BY created_at DESC LIMIT 200"#,
@@ -3123,8 +3144,8 @@ pub async fn update_card_token(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let updated = sqlx::query(
         "UPDATE card_tokens SET status = $2, updated_at = now() WHERE id = $1 AND env_id = $3",
     )
@@ -3152,6 +3173,7 @@ pub async fn update_card_token(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "id": id, "status": req.status })))
 }
 
@@ -3191,8 +3213,8 @@ pub async fn update_3ds_record(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let updated = sqlx::query(
         "UPDATE threeds_records SET authentication_status = COALESCE($2, authentication_status), risk_score = COALESCE($3, risk_score), updated_at = now() WHERE id = $1 AND env_id = $4",
     )
@@ -3221,6 +3243,7 @@ pub async fn update_3ds_record(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "id": id, "updated": true })))
 }
 
@@ -3262,8 +3285,8 @@ pub async fn set_card_profile(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let updated = sqlx::query(
         "UPDATE cards SET card_profile_id = $2, updated_at = now() WHERE id = $1 AND env_id = $3",
     )
@@ -3277,6 +3300,7 @@ pub async fn set_card_profile(
     if updated == 0 {
         return Err((StatusCode::NOT_FOUND, format!("card {id} not found")));
     }
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "card_id": id, "profile_id": req.profile_id }),
     ))
@@ -3468,8 +3492,8 @@ pub async fn get_card_product_plan(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"SELECT id, name, issuing_plan, expiry_plan, profile_id
              FROM card_products WHERE id = $1 AND env_id = $2"#,
@@ -3533,8 +3557,8 @@ pub async fn update_card_product_plan(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"UPDATE card_products SET
               issuing_plan = COALESCE($2, issuing_plan),
@@ -3570,6 +3594,7 @@ pub async fn update_card_product_plan(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(CardProductPlanResponse {
         id: row.get("id"),
         name: row.get("name"),
@@ -3627,8 +3652,8 @@ pub async fn add_card_product_account_ranges(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM card_products WHERE id = $1 AND env_id = $2)",
     )
@@ -3680,6 +3705,7 @@ pub async fn add_card_product_account_ranges(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(out))
 }
 
@@ -3717,8 +3743,8 @@ pub async fn remove_card_product_account_ranges(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let mut removed = 0u64;
     for range in &req.account_ranges {
         removed += sqlx::query(
@@ -3744,6 +3770,7 @@ pub async fn remove_card_product_account_ranges(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
@@ -3773,8 +3800,8 @@ pub async fn list_card_product_account_ranges(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, product_id, account_range_id, created_at
              FROM card_product_account_ranges
@@ -3893,8 +3920,8 @@ pub async fn sandbox_simulate_card_txn(
         sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
     let result = sandbox_card_result(&req);
     let id = record_sandbox(&mut conn, a.env_id(), "card_transaction", &input, &result).await?;
@@ -3943,8 +3970,8 @@ pub async fn sandbox_simulate_credit_transfer(
         sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
     let result = sandbox_credit_transfer_result(&req);
     let id = record_sandbox(&mut conn, a.env_id(), "credit_transfer", &input, &result).await?;
@@ -3992,8 +4019,8 @@ pub async fn sandbox_simulate_swift_agi(
         sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
     let result = sandbox_swift_result(&req);
     let id = record_sandbox(&mut conn, a.env_id(), "swift_agi", &input, &result).await?;
@@ -4041,8 +4068,8 @@ pub async fn sandbox_simulate_fedwire(
         sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
     let result = sandbox_fedwire_result(&req);
     let id = record_sandbox(&mut conn, a.env_id(), "fedwire", &input, &result).await?;
@@ -4083,8 +4110,8 @@ pub async fn sandbox_resume_instruction(
         sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         "UPDATE instructions SET state = 'processing', updated_at = now() WHERE id = $1 AND env_id = $2 AND state = 'awaiting_input' RETURNING id, state",
     )
@@ -4107,6 +4134,7 @@ pub async fn sandbox_resume_instruction(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "id": id, "state": row.get::<String, _>("state") }),
     ))
@@ -4198,8 +4226,8 @@ pub async fn create_scheduled_payment(
         sentin8::shield::EvalTarget::new("bank8:payments:scheduled-payments:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"INSERT INTO scheduled_payments
              (env_id, account_id, amount, currency, schedule_type, recurrence_rule, next_run_at, status)
@@ -4226,6 +4254,7 @@ pub async fn create_scheduled_payment(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(ScheduledPaymentResponse {
         id: sp_id,
         account_id: row.get("account_id"),
@@ -4261,8 +4290,8 @@ pub async fn list_scheduled_payments(
         sentin8::shield::EvalTarget::new("bank8:payments:scheduled-payments:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, account_id, amount, currency, schedule_type, next_run_at, status, created_at
              FROM scheduled_payments WHERE env_id = $1 ORDER BY created_at DESC LIMIT 200"#,
@@ -4313,8 +4342,8 @@ pub async fn get_scheduled_payment(
         sentin8::shield::EvalTarget::new("bank8:payments:scheduled-payments:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"SELECT id, account_id, amount, currency, schedule_type, next_run_at, status, created_at
              FROM scheduled_payments WHERE id = $1 AND env_id = $2"#,
@@ -4366,8 +4395,8 @@ pub async fn cancel_scheduled_payment(
         sentin8::shield::EvalTarget::new("bank8:payments:scheduled-payments:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let updated = sqlx::query(
         "UPDATE scheduled_payments SET status = 'cancelled', updated_at = now() WHERE id = $1 AND env_id = $2",
     )
@@ -4396,6 +4425,7 @@ pub async fn cancel_scheduled_payment(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "id": id, "status": "cancelled" })))
 }
 
@@ -4820,8 +4850,8 @@ pub async fn attach_rule_to_instrument(
         sentin8::shield::EvalTarget::new("bank8:payments:rules:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rules WHERE id = $1 AND env_id = $2)")
             .bind(req.rule_id)
@@ -4867,6 +4897,7 @@ pub async fn attach_rule_to_instrument(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "attached": true })))
 }
 
@@ -4901,8 +4932,8 @@ pub async fn detach_rule_from_instrument(
         sentin8::shield::EvalTarget::new("bank8:payments:rules:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let removed = sqlx::query(
         "DELETE FROM rule_instruments WHERE env_id = $1 AND rule_id = $2 AND instrument_id = $3",
     )
@@ -4913,6 +4944,7 @@ pub async fn detach_rule_from_instrument(
     .await
     .map_err(err_db)?
     .rows_affected();
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "detached": removed > 0 })))
 }
 
@@ -4943,8 +4975,8 @@ pub async fn update_core(
         sentin8::shield::EvalTarget::new("bank8:payments:cores:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"UPDATE cores SET
               name = COALESCE($2, name),
@@ -4977,6 +5009,7 @@ pub async fn update_core(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({
         "id": row.get::<Uuid, _>("id"),
         "name": row.get::<String, _>("name"),
@@ -5027,8 +5060,8 @@ pub async fn update_core_balance_endpoint(
         sentin8::shield::EvalTarget::new("bank8:payments:cores:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let updated = sqlx::query(
         r#"UPDATE cores
               SET config = jsonb_set(COALESCE(config, '{}'::jsonb), '{balance_endpoint_mode}', to_jsonb($2::text), true),
@@ -5057,6 +5090,7 @@ pub async fn update_core_balance_endpoint(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "core_id": id, "balance_endpoint_mode": req.mode }),
     ))
@@ -5235,23 +5269,36 @@ pub async fn process_instruction_by_id(
         sentin8::shield::EvalTarget::new("bank8:payments:instructions:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
-    let row = sqlx::query(
-        r#"UPDATE instructions
-              SET state = CASE state
-                    WHEN 'awaiting_input' THEN 'processing'
-                    WHEN 'received' THEN 'processing'
-                    ELSE state END,
-              updated_at = now()
-            WHERE id = $1 AND env_id = $2 RETURNING state"#,
+    // This route used to run its own UPDATE that only moved `awaiting_input`
+    // and `received` to `processing`, leaving a fresh `pending` instruction
+    // exactly where it started: `POST .../process` answered 200 with
+    // `state: "pending"` and nothing downstream ever ran. Route through the
+    // state machine instead, which validates the transition and writes the
+    // audit event.
+    match crate::state_machine::transition(
+        &state.pool,
+        a.env_id(),
+        id,
+        crate::state_machine::InstructionState::Processing,
     )
-    .bind(id)
-    .bind(a.env_id())
-    .fetch_optional(&mut *conn)
     .await
-    .map_err(err_db)?
-    .ok_or((StatusCode::NOT_FOUND, format!("instruction {id} not found")))?;
+    {
+        Ok(_) => {}
+        Err(e) if e.contains("not found") || e.contains("no rows") => {
+            return Err((StatusCode::NOT_FOUND, format!("instruction {id} not found")))
+        }
+        Err(e) => return Err((StatusCode::CONFLICT, e)),
+    }
+
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
+    let row = sqlx::query("SELECT state FROM instructions WHERE id = $1 AND env_id = $2")
+        .bind(id)
+        .bind(a.env_id())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(err_db)?
+        .ok_or((StatusCode::NOT_FOUND, format!("instruction {id} not found")))?;
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
         a.env_id(),
@@ -5266,6 +5313,7 @@ pub async fn process_instruction_by_id(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "id": id, "state": row.get::<String, _>("state") }),
     ))
@@ -5298,8 +5346,8 @@ pub async fn cancel_instruction_by_id(
         sentin8::shield::EvalTarget::new("bank8:payments:instructions:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"UPDATE instructions
               SET state = 'cancelled', updated_at = now()
@@ -5330,6 +5378,7 @@ pub async fn cancel_instruction_by_id(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "id": id, "state": row.get::<String, _>("state") }),
     ))
@@ -5370,8 +5419,8 @@ pub async fn repair_instruction_by_id(
         sentin8::shield::EvalTarget::new("bank8:payments:instructions:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"UPDATE instructions
               SET input = COALESCE($3, input),
@@ -5403,6 +5452,7 @@ pub async fn repair_instruction_by_id(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(
         serde_json::json!({ "id": id, "state": row.get::<String, _>("state") }),
     ))
@@ -5458,8 +5508,8 @@ pub async fn create_initiation_app(
         sentin8::shield::EvalTarget::new("bank8:payments:integrations:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"INSERT INTO initiation_apps (env_id, name, app_type, status, config)
            VALUES ($1, $2, $3, 'active', $4)
@@ -5487,6 +5537,7 @@ pub async fn create_initiation_app(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(InitiationAppResponse {
         id: app_id,
         name: row.get("name"),
@@ -5520,8 +5571,8 @@ pub async fn list_initiation_apps(
         sentin8::shield::EvalTarget::new("bank8:payments:integrations:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, name, app_type, status, created_at
              FROM initiation_apps WHERE env_id = $1 ORDER BY created_at DESC LIMIT 200"#,
@@ -5570,8 +5621,8 @@ pub async fn list_cardholder_cards(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT id, status, pan_last_digits, expiry_date, card_profile_id, created_at
              FROM cards WHERE env_id = $1 AND cardholder_id = $2
@@ -5619,8 +5670,8 @@ pub async fn get_card_token(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
         r#"SELECT id, card_id, status, created_at
              FROM card_tokens WHERE id = $1 AND env_id = $2"#,
@@ -5665,8 +5716,8 @@ pub async fn list_config_packs(
         sentin8::shield::EvalTarget::new("bank8:payments:rules:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rules: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rules WHERE env_id = $1")
         .bind(a.env_id())
         .fetch_one(&mut *conn)
@@ -5717,8 +5768,8 @@ pub async fn list_on_us_routing(
         sentin8::shield::EvalTarget::new("bank8:payments:instructions:read"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let rows = sqlx::query(
         r#"SELECT target_bic, target_env_id, route_type, priority, active, created_at
              FROM on_us_routes WHERE env_id = $1 ORDER BY priority ASC LIMIT 200"#,
@@ -5767,8 +5818,8 @@ pub async fn delete_payee(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:write"),
     )
     .await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
     let updated = sqlx::query(
         "UPDATE payees SET status = 'removed', updated_at = now() WHERE id = $1 AND env_id = $2",
     )
@@ -5795,6 +5846,7 @@ pub async fn delete_payee(
         ),
     )
     .await;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(serde_json::json!({ "id": id, "status": "removed" })))
 }
 

@@ -103,21 +103,30 @@ impl InstructionState {
 /// self-transition is a no-op (returns true without writing).
 pub async fn transition(
     pool: &PgPool,
+    env_id: uuid::Uuid,
     instruction_id: uuid::Uuid,
     to: InstructionState,
 ) -> Result<bool, String> {
-    transition_with_audit(pool, instruction_id, to, None, None).await
+    transition_with_audit(pool, env_id, instruction_id, to, None, None).await
 }
 
 /// Transition with an optional audit message and actor.
 pub async fn transition_with_audit(
     pool: &PgPool,
+    env_id: uuid::Uuid,
     instruction_id: uuid::Uuid,
     to: InstructionState,
     actor: Option<&str>,
     message: Option<&str>,
 ) -> Result<bool, String> {
     let mut tx = pool.begin().await.map_err(|e| format!("begin: {e}"))?;
+
+    // `instructions` is FORCE-RLS and `sentin8_set_tenant_context` is
+    // TRANSACTION-LOCAL, so the context MUST be set on THIS transaction.
+    // Without it the `SELECT ... FOR UPDATE` below matches no row (RLS hides
+    // it) and every transition fails with "load state: no rows returned",
+    // which reads from the outside as "processing did nothing".
+    crate::handlers::set_tenant_context(&mut tx, env_id).await;
 
     // Load current state.
     let current: String =
@@ -161,18 +170,28 @@ pub async fn transition_with_audit(
     .map_err(|e| format!("update state: {e}"))?;
 
     // Record audit event.
-    let audit_payload = serde_json::json!({
-        "instruction_id": instruction_id,
+    // Columns come from the REAL audit_events schema (env_id, action,
+    // target_resource_type, target_resource_id, timestamp). The previous
+    // insert named `event_type`/`payload`, which do not exist: Postgres
+    // aborted the transaction, the error was discarded by `let _ =`, and the
+    // following `commit()` then rolled the state change back - so `POST
+    // /process` logged a transition that never persisted and the instruction
+    // stayed 'pending' forever.
+    let audit_detail = serde_json::json!({
         "from": from.as_str(),
         "to": to.as_str(),
         "actor": actor,
         "message": message,
     });
     let _ = sqlx::query(
-        r#"INSERT INTO audit_events (event_type, payload)
-           VALUES ('instruction.state_transition', $1)"#,
+        r#"INSERT INTO audit_events
+               (env_id, action, target_resource_type, target_resource_id,
+                correlation_id, timestamp)
+           VALUES ($1, 'instruction.state_transition', 'instruction', $2, $3, now())"#,
     )
-    .bind(&audit_payload)
+    .bind(env_id)
+    .bind(instruction_id.to_string())
+    .bind(&audit_detail)
     .execute(&mut *tx)
     .await;
 

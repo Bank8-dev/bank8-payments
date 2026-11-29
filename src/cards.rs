@@ -101,10 +101,13 @@ pub fn validate_card_transition(from: CardState, to: CardState) -> Result<(), St
 }
 
 /// Load the current state of a card.
-async fn load_card_state(pool: &sqlx::PgPool, card_id: Uuid) -> Result<CardState, String> {
+async fn load_card_state(
+    conn: &mut sqlx::PgConnection,
+    card_id: Uuid,
+) -> Result<CardState, String> {
     let row = sqlx::query("SELECT status FROM cards WHERE id = $1")
         .bind(card_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("card {card_id} not found"))?;
@@ -118,41 +121,57 @@ async fn load_card_state(pool: &sqlx::PgPool, card_id: Uuid) -> Result<CardState
 /// changed, `Ok(false)` when the card was already in the target state
 /// (idempotent no-op).
 pub async fn transition_card_state(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
     card_id: Uuid,
     to: CardState,
 ) -> Result<bool, String> {
-    let from = load_card_state(pool, card_id).await?;
+    let from = load_card_state(conn, card_id).await?;
     if from == to {
         return Ok(false);
     }
     validate_card_transition(from, to)?;
 
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    // SAVEPOINT, not a new transaction: the caller's connection already holds
+    // the tenant context (transaction-local), and opening a second transaction
+    // from the POOL would both lose that context and commit independently.
+    sqlx::query("SAVEPOINT card_transition")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let rows = sqlx::query("UPDATE cards SET status = $2, updated_at = now() WHERE id = $1")
         .bind(card_id)
         .bind(to.as_str())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?
         .rows_affected();
     if rows == 0 {
-        tx.rollback().await.map_err(|e| e.to_string())?;
+        sqlx::query("ROLLBACK TO SAVEPOINT card_transition")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
         return Err(format!("card {card_id} not found"));
     }
 
     sqlx::query(
         r#"INSERT INTO audit_events
-               (action, target_resource_type, target_resource_id, timestamp)
-           VALUES ('card.state_transition', 'card', $1, now())"#,
+               (env_id, action, target_resource_type, target_resource_id, timestamp)
+           VALUES ($1, 'card.state_transition', 'card', $2, now())"#,
     )
+    .bind(env_id)
     .bind(card_id.to_string())
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
 
-    tx.commit().await.map_err(|e| e.to_string())?;
+    // Release the savepoint; the CALLER still owns the transaction (and the
+    // tenant context), so it is the caller that commits.
+    sqlx::query("RELEASE SAVEPOINT card_transition")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -306,27 +325,27 @@ impl CardEncryption {
 // ── Story - Card activation/deactivation ────────────────────────
 
 /// Activate a card - transition to `Active`.
-pub async fn activate_card(pool: &sqlx::PgPool, card_id: Uuid) -> Result<(), String> {
-    transition_card_state(pool, card_id, CardState::Active).await?;
+pub async fn activate_card(conn: &mut sqlx::PgConnection, env_id: Uuid, card_id: Uuid) -> Result<(), String> {
+    transition_card_state(conn, env_id, card_id, CardState::Active).await?;
     Ok(())
 }
 
 /// Freeze a card - transition to `Suspended`.
-pub async fn freeze_card(pool: &sqlx::PgPool, card_id: Uuid) -> Result<(), String> {
-    transition_card_state(pool, card_id, CardState::Suspended).await?;
+pub async fn freeze_card(conn: &mut sqlx::PgConnection, env_id: Uuid, card_id: Uuid) -> Result<(), String> {
+    transition_card_state(conn, env_id, card_id, CardState::Suspended).await?;
     Ok(())
 }
 
 /// Unfreeze a card - transition from `Suspended` to `Active`.
-pub async fn unfreeze_card(pool: &sqlx::PgPool, card_id: Uuid) -> Result<(), String> {
-    let from = load_card_state(pool, card_id).await?;
+pub async fn unfreeze_card(conn: &mut sqlx::PgConnection, env_id: Uuid, card_id: Uuid) -> Result<(), String> {
+    let from = load_card_state(conn, card_id).await?;
     if from != CardState::Suspended {
         return Err(format!(
             "card {card_id} is not suspended (current: {})",
             from.as_str()
         ));
     }
-    transition_card_state(pool, card_id, CardState::Active).await?;
+    transition_card_state(conn, env_id, card_id, CardState::Active).await?;
     Ok(())
 }
 
@@ -341,15 +360,15 @@ pub async fn unfreeze_card(pool: &sqlx::PgPool, card_id: Uuid) -> Result<(), Str
 /// digits only in `pan_last_digits` and leaves the full PAN handling to the
 /// caller.
 pub async fn replace_card(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     card_id: Uuid,
     new_pan: &str,
 ) -> Result<Uuid, String> {
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-
+    // The caller owns the transaction (and the transaction-local tenant
+    // context), so this function must not open its own from the pool.
     let row = sqlx::query("SELECT env_id, cardholder_id, card_product_id FROM cards WHERE id = $1")
         .bind(card_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("card {card_id} not found"))?;
@@ -378,18 +397,17 @@ pub async fn replace_card(
     .bind(cardholder_id)
     .bind(card_product_id)
     .bind(&pan_last_digits)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
     let new_id: Uuid = new_row.get("id");
 
     sqlx::query("UPDATE cards SET status = 'disabled', updated_at = now() WHERE id = $1")
         .bind(card_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
 
-    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(new_id)
 }
 
@@ -936,13 +954,13 @@ pub struct PinVerifyResult {
 /// provided value; on mismatch `pin_attempts` is incremented and the
 /// card is suspended when it reaches 3.
 pub async fn verify_pin(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     card_id: Uuid,
     pin_hash: &str,
 ) -> Result<PinVerifyResult, String> {
     let row = sqlx::query("SELECT pin_hash, pin_attempts FROM cards WHERE id = $1")
         .bind(card_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("card {card_id} not found"))?;
@@ -959,7 +977,7 @@ pub async fn verify_pin(
         // Reset attempts on success.
         let _ = sqlx::query("UPDATE cards SET pin_attempts = 0, updated_at = now() WHERE id = $1")
             .bind(card_id)
-            .execute(pool)
+            .execute(&mut *conn)
             .await;
         return Ok(PinVerifyResult {
             card_id,
@@ -981,13 +999,13 @@ pub async fn verify_pin(
         )
         .bind(card_id)
         .bind(new_attempts)
-        .execute(pool)
+        .execute(&mut *conn)
         .await;
     } else {
         let _ = sqlx::query("UPDATE cards SET pin_attempts = $2, updated_at = now() WHERE id = $1")
             .bind(card_id)
             .bind(new_attempts)
-            .execute(pool)
+            .execute(&mut *conn)
             .await;
     }
 
@@ -1022,7 +1040,7 @@ pub struct PinChangeResult {
 /// reset. On failure `pin_attempts` is incremented (same policy as
 /// `verify_pin`).
 pub async fn change_pin(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     card_id: Uuid,
     old_pin_hash: &str,
     new_pin_hash: &str,
@@ -1033,7 +1051,7 @@ pub async fn change_pin(
 
     let row = sqlx::query("SELECT pin_hash, pin_attempts FROM cards WHERE id = $1")
         .bind(card_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("card {card_id} not found"))?;
@@ -1041,10 +1059,16 @@ pub async fn change_pin(
     let stored_hash: Option<String> = row.get("pin_hash");
     let attempts: i32 = row.get("pin_attempts");
 
-    let matches = stored_hash
-        .as_deref()
-        .map(|h| !h.is_empty() && h == old_pin_hash)
-        .unwrap_or(false);
+    // A card with NO PIN yet accepts a first-time set: there is nothing to
+    // verify the old hash against. Without this, `change_pin` incremented the
+    // attempt counter instead of storing the PIN, and three "sets" SUSPENDED
+    // the card.
+    let has_pin = stored_hash.as_deref().map(|h| !h.is_empty()).unwrap_or(false);
+    let matches = if has_pin {
+        stored_hash.as_deref() == Some(old_pin_hash)
+    } else {
+        old_pin_hash.is_empty()
+    };
 
     if !matches {
         let new_attempts = attempts + 1;
@@ -1058,14 +1082,14 @@ pub async fn change_pin(
             )
             .bind(card_id)
             .bind(new_attempts)
-            .execute(pool)
+            .execute(&mut *conn)
             .await;
         } else {
             let _ =
                 sqlx::query("UPDATE cards SET pin_attempts = $2, updated_at = now() WHERE id = $1")
                     .bind(card_id)
                     .bind(new_attempts)
-                    .execute(pool)
+                    .execute(&mut *conn)
                     .await;
         }
         return Ok(PinChangeResult {
@@ -1083,7 +1107,7 @@ pub async fn change_pin(
     )
     .bind(card_id)
     .bind(new_pin_hash)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?
     .rows_affected();

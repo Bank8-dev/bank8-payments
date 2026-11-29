@@ -7,7 +7,7 @@
 #
 # Self-contained dev controls for THIS service. Sources the root .env for
 # fleet env, guarantees the dev infra, and uses an ABSOLUTE
-# SENTIN8_CAPTAIN_BINARY_PREFIX (cwd-independent — RS §4.5.1-1).
+# Binary paths are enrollment-recorded (BINPATH-1: captain:binary:{service_type}).
 SHELL := /bin/bash
 CARGO ?= cargo
 
@@ -40,11 +40,6 @@ CLI_RUN = $(if $(CLI_BIN),$(CLI_BIN),cargo run $(RELEASE) --quiet --manifest-pat
 
 # Absolute binary-prefix chain for captain spawning: this repo's
 # target/$(PROFILE) first, then every platform service repo's
-# target/$(PROFILE) (cwd-independent — RS §4.5.1-1).
-PREFIX_DIRS := $(CURDIR)/target/$(PROFILE) \
-	$(foreach d,$(wildcard $(PLATFORM)/sentin8-*),$(if $(wildcard $(d)/target/$(PROFILE)),$(d)/target/$(PROFILE),))
-space := $(empty) $(empty)
-PREFIX := $(subst $(space),:,$(strip $(PREFIX_DIRS)))
 
 # Catalog-path hardening (RS §4.5.1): make every root-.env CATALOG_PATHS
 # entry absolute (they are TREE_ROOT-relative in .env.example), then append
@@ -123,7 +118,6 @@ start: ## Start THIS service: infra + trimmed boot if captain is down; idempoten
 	@test -f $(ROOT_ENV) || { echo "ERROR: no root env — create $(ROOT_ENV) (copy .env.example)" >&2; exit 1; }
 	@if [ -z "$(CLI_BIN)" ] && [ ! -f "$(CLI_DIR)/Cargo.toml" ]; then \
 		echo "ERROR: sentin8-cli not found — clone the platform group or install it" >&2; exit 1; fi
-	@export SENTIN8_CAPTAIN_BINARY_PREFIX="$(PREFIX)"; \
 	export SENTIN8_PG_POOL_MAX=$${SENTIN8_PG_POOL_MAX:-8}; \
 	set -a; . $(ROOT_ENV); set +a; \
 	$(call run_dir_fix); \
