@@ -56,6 +56,9 @@ pub async fn execute_rule_func(
         // module during rule evaluation; rules are pure functions over their
         // input context. Callback config is omitted.
         callback_config: None,
+        // Rules are pure functions of their input; a replayed evaluation is
+        // expected to yield the same answer, so no cache key is set.
+        idempotency_key: None,
     };
     let _ = CallbackConfig {
         base_url: String::new(),
@@ -137,6 +140,7 @@ mod tests {
             hook: "rule".to_string(),
             context: input.clone(),
             callback_config: None,
+            idempotency_key: None,
         };
         let serialized = serde_json::to_value(&req).expect("serialize");
         assert_eq!(serialized["hook"], "rule");
