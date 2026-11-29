@@ -390,7 +390,7 @@ use crate::templates;
         admin_data::AdminSettingsResponse,
         admin_data::AdminSimulatorState,
         admin_data::AdminSimulatorToggle,
-        sentin8::rfw::policy_pages::AdminDataRows,
+        sentin8::sdui::policy_pages::AdminDataRows,
         sentin8::middleware::health::LiveHealth,
     )),
     security(),

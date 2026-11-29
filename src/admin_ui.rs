@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bank8:Payments Admin UI handlers - RFW (Remote Flutter Widget) definitions.
+//! Bank8:Payments Admin UI handlers - SDUI (Server-Driven UI) definitions.
 //! Each handler returns an `AdminUiPage` that Sentin8:Dash fetches via
 //! `GET /v1/admin/ui/{page}` and renders at runtime.
 
@@ -12,16 +12,16 @@ use axum::{
     http::HeaderMap,
     Json,
 };
-use sentin8::rfw::page::*;
-use sentin8::rfw::response::AdminUiResponse;
-use sentin8::rfw::widget::*;
+use sentin8::sdui::page::*;
+use sentin8::sdui::response::AdminUiResponse;
+use sentin8::sdui::widget::*;
 
 use crate::handlers::AppState;
 #[utoipa::path(
     get,
     path = "/v1/admin/ui/{page}",
     responses(
-        (status = 200, description = "OK", body = sentin8::rfw::AdminUiResponse),
+        (status = 200, description = "OK", body = sentin8::sdui::AdminUiResponse),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing the payments scope gate"),
     ),
@@ -29,7 +29,7 @@ use crate::handlers::AppState;
     tag = "admin-ui",
 )]
 
-/// GET /v1/admin/ui/{page} - return RFW definition for the requested admin page.
+/// GET /v1/admin/ui/{page} - return SDUI definition for the requested admin page.
 pub async fn get_admin_ui(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -62,8 +62,8 @@ pub async fn get_admin_ui(
         "settings" => settings_page(),
         // ── Policy Studio (design §3.7, story 28.14) - shared page
         // constructors; the guard guarantees `Some` (§3.7 dispatch).
-        p if sentin8::rfw::policy_page("bank8:payments", p).is_some() => {
-            sentin8::rfw::policy_page("bank8:payments", p)
+        p if sentin8::sdui::policy_page("bank8:payments", p).is_some() => {
+            sentin8::sdui::policy_page("bank8:payments", p)
                 .expect("policy_page checked in guard")
                 .build()
         }
@@ -80,10 +80,10 @@ pub async fn get_admin_ui(
 
 fn overview_page() -> AdminUiPage {
     AdminPage::new("Payments Overview")
-        .widget(RemoteWidget::Card(WidgetCard {
+        .widget(SduiWidget::Card(WidgetCard {
             title: Some("Instructions Summary".into()),
             subtitle: None,
-            children: vec![RemoteWidget::Text(WidgetText {
+            children: vec![SduiWidget::Text(WidgetText {
                 text:
                     "Instructions, rules, cards, files, integrations, manual decisions, simulator."
                         .into(),
@@ -93,7 +93,7 @@ fn overview_page() -> AdminUiPage {
             })],
             actions: vec![],
         }))
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -130,7 +130,7 @@ fn overview_page() -> AdminUiPage {
 
 fn instructions_page() -> AdminUiPage {
     AdminPage::new("Instructions")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -174,7 +174,7 @@ fn instructions_page() -> AdminUiPage {
 
 fn payments_page() -> AdminUiPage {
     AdminPage::new("Payments")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -218,7 +218,7 @@ fn rules_page() -> AdminUiPage {
             endpoint: None,
             icon: Some("add".into()),
         })
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -255,7 +255,7 @@ fn rules_page() -> AdminUiPage {
 
 fn cards_page() -> AdminUiPage {
     AdminPage::new("Cards")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -292,7 +292,7 @@ fn cards_page() -> AdminUiPage {
 
 fn files_page() -> AdminUiPage {
     AdminPage::new("Files")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -329,7 +329,7 @@ fn files_page() -> AdminUiPage {
 
 fn integrations_page() -> AdminUiPage {
     AdminPage::new("Integrations")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -366,7 +366,7 @@ fn integrations_page() -> AdminUiPage {
 
 fn parameters_page() -> AdminUiPage {
     AdminPage::new("Parameters")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -403,7 +403,7 @@ fn parameters_page() -> AdminUiPage {
 
 fn cores_page() -> AdminUiPage {
     AdminPage::new("Cores")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -433,7 +433,7 @@ fn cores_page() -> AdminUiPage {
 
 fn mandates_page() -> AdminUiPage {
     AdminPage::new("Mandates (BETA)")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -463,7 +463,7 @@ fn mandates_page() -> AdminUiPage {
 
 fn directories_page() -> AdminUiPage {
     AdminPage::new("Membership Directories")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -493,7 +493,7 @@ fn directories_page() -> AdminUiPage {
 
 fn calendars_page() -> AdminUiPage {
     AdminPage::new("Calendars")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -523,7 +523,7 @@ fn calendars_page() -> AdminUiPage {
 
 fn decisions_page() -> AdminUiPage {
     AdminPage::new("Manual Decisions")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "id".into(),
@@ -560,7 +560,7 @@ fn decisions_page() -> AdminUiPage {
 
 fn simulator_page() -> AdminUiPage {
     AdminPage::new("Simulator")
-        .widget(RemoteWidget::Native(WidgetNative {
+        .widget(SduiWidget::Native(WidgetNative {
             widget_name: "payment_simulator".into(),
             props: serde_json::json!({}),
             data_endpoint: Some("/simulator/run".into()),
@@ -570,7 +570,7 @@ fn simulator_page() -> AdminUiPage {
 
 fn settings_page() -> AdminUiPage {
     AdminPage::new("Payments Settings")
-        .widget(RemoteWidget::Text(WidgetText {
+        .widget(SduiWidget::Text(WidgetText {
             text: "Bank8:Payments configuration settings.".into(),
             text_type: WidgetTextType::Body,
             align: TextAlign::Left,

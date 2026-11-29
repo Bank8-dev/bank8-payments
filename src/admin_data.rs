@@ -3,9 +3,9 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! Admin data endpoints (RFW data-plane, design §5.8).
+//! Admin data endpoints (SDUI data-plane, design §5.8).
 //! Every `data_endpoint` advertised in `registration.rs` gets a GET handler
-//! here so Sentin8:Dash never 404s. The RFW renderer only supports POST, so
+//! here so Sentin8:Dash never 404s. The SDUI renderer only supports POST, so
 //! form-submit pages additionally get a POST alias that forwards to the
 //! matching public handler. All routes go through the standard authorization
 //! pipeline and set tenant context before querying.
@@ -15,7 +15,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use sentin8::rfw::policy_pages::AdminDataRows;
+use sentin8::sdui::policy_pages::AdminDataRows;
 use serde::Serialize;
 use sqlx::Row;
 use utoipa::ToSchema;

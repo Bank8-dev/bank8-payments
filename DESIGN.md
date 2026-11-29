@@ -257,7 +257,7 @@ Internal (M2M proxy-back, the Flow contract):
 | `GET /v1/internal/{payments,payment-instruments,account-links,parameters,rules,integrations}/{id}` | Flow steps | data access for step execution |
 | `POST /v1/internal/authorisations/expire` | Cron/scheme callbacks | authorisation expiry sweep |
 
-Admin/RFW: `/v1/admin/ui/{page}` + `/v1/admin/{resource}` (policy-sets/
+Admin/SDUI: `/v1/admin/ui/{page}` + `/v1/admin/{resource}` (policy-sets/
 relations/attributes shared pages + payments data plane).
 
 **Event families** (family `payments`, DBX producer path): the

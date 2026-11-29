@@ -473,9 +473,9 @@ pub fn routes(
             "/v1/internal/schedules/trigger",
             post(handlers::trigger_schedule_internal),
         )
-        // ── Admin UI (RFW) ─────────────────────────────────────────────────
+        // ── Admin UI (SDUI) ─────────────────────────────────────────────────
         .route("/v1/admin/ui/{*page}", get(crate::admin_ui::get_admin_ui))
-        // Admin data endpoints (RFW data plane)
+        // Admin data endpoints (SDUI data plane)
         .route("/v1/admin/overview", get(crate::admin_data::overview))
         .route(
             "/v1/admin/instructions",
