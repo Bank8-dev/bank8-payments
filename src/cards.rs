@@ -234,17 +234,22 @@ impl CardEncryption {
     /// travels with the payload.
     pub fn encrypt_pan(pan: &str, key: &[u8]) -> Result<String, String> {
         use aes_gcm::aead::{rand_core::RngCore as _, Aead as _, KeyInit as _, OsRng};
-        use aes_gcm::{Aes256Gcm, Key, Nonce};
+        use aes_gcm::{Aes256Gcm, Nonce};
 
+        // `new_from_slice` rather than `new(Key::from_slice(..))`: the
+        // GenericArray `from_slice` is deprecated and CI denies warnings, so
+        // the constructor that validates the length is both the supported path
+        // and the one that reports a wrong-sized key as an error.
         let key_bytes = Self::key_bytes(key)?;
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+        let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+            .map_err(|_| "card encryption key has the wrong length".to_string())?;
 
         let mut nonce_bytes = [0u8; Self::NONCE_LEN];
         OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
 
         let ciphertext = cipher
-            .encrypt(nonce, pan.as_bytes())
+            .encrypt(&nonce, pan.as_bytes())
             .map_err(|_| "card encryption failed".to_string())?;
 
         // nonce || ciphertext(+tag)
@@ -261,7 +266,7 @@ impl CardEncryption {
     /// plausible card number.
     pub fn decrypt_pan(encrypted: &str, key: &[u8]) -> Result<String, String> {
         use aes_gcm::aead::{Aead as _, KeyInit as _};
-        use aes_gcm::{Aes256Gcm, Key, Nonce};
+        use aes_gcm::{Aes256Gcm, Nonce};
 
         let key_bytes = Self::key_bytes(key)?;
         let payload = B64
@@ -271,9 +276,15 @@ impl CardEncryption {
             return Err("card payload is too short to hold a nonce".into());
         }
         let (nonce_bytes, ciphertext) = payload.split_at(Self::NONCE_LEN);
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+        // The payload is adversarial input, so the nonce is converted with a
+        // checked copy rather than indexed - the length was validated above.
+        let nonce: [u8; Self::NONCE_LEN] = nonce_bytes
+            .try_into()
+            .map_err(|_| "card payload nonce has the wrong length".to_string())?;
+        let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+            .map_err(|_| "card decryption key has the wrong length".to_string())?;
         let plaintext = cipher
-            .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+            .decrypt(&Nonce::from(nonce), ciphertext)
             .map_err(|_| "card decryption failed (wrong key or tampered payload)".to_string())?;
         String::from_utf8(plaintext).map_err(|e| format!("decrypted PAN is not UTF-8: {e}"))
     }

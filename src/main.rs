@@ -24,6 +24,10 @@ mod auth;
 mod b8_flows;
 #[allow(dead_code)]
 mod calendars;
+// `cards` is a library: lib.rs exposes it whole and its tests exercise the full
+// API, but the worker only reaches the token path. CI denies warnings, so the
+// unused remainder would fail the blocking build gate.
+#[allow(dead_code)]
 mod cards;
 #[allow(dead_code)]
 mod clu;
