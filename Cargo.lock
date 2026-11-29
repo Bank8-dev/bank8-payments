@@ -717,6 +717,7 @@ dependencies = [
 [[package]]
 name = "bank8-policy-harness"
 version = "1.0.0"
+source = "git+https://github.com/Bank8-dev/bank8-policy-harness?tag=harness-v1.0.0#c13174bd8e389e7f5bd4cf7cf75bc4ddde3b310d"
 dependencies = [
  "sentin8",
  "uuid",

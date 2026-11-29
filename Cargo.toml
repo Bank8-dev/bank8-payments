@@ -63,4 +63,8 @@ sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "fun
 
 [dev-dependencies]
 # Shared Sentin8:Policy contract - one copy instead of eight (TST-11).
-bank8-policy-harness = { path = "../bank8-policy-harness" }
+#
+# Pinned by tag like every other shared SDK, NOT by path: CI checks out one
+# repository, so a path dependency into a sibling directory cannot resolve and
+# the build gate fails before a single test runs.
+bank8-policy-harness = { git = "https://github.com/Bank8-dev/bank8-policy-harness", tag = "harness-v1.0.0" }
