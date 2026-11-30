@@ -103,6 +103,18 @@ async fn resolve_caller_customer_id(
         .flatten()
 }
 
+/// Whether the caller may read ALL cardholders in the env (vs only their own).
+///
+/// `is_holder()` is purely `!holder:view-all`, so the Bank8:Admin operator - a
+/// staff USER token that does not request `holder:view-all` - is classified as a
+/// holder and would be force-scoped to its (non-existent) own cardholders. An
+/// env admin (`sentin8:sys:env:admin`) is the operator who manages the env, so
+/// treat it as env-wide. RLS enforces the SAME rule (`cardholders_select`), so
+/// this is the service-layer mirror, not the only gate.
+fn cardholders_env_wide(auth: &crate::auth::AuthContext) -> bool {
+    !auth.is_holder() || auth.claims.is_env_admin()
+}
+
 // ── Types ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -4375,21 +4387,26 @@ pub async fn list_cardholders(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context_ext(&mut *conn, &a).await;
-    let forced_customer_id = resolve_caller_customer_id(&mut conn, &a).await;
-    let sql = if a.is_holder() {
-        format!(
-            "SELECT {CARDHOLDER_COLUMN_LIST} FROM cardholders WHERE status = 'active' AND customer_id = $1 ORDER BY created_at DESC LIMIT 100"
-        )
+    let env_wide = cardholders_env_wide(&a);
+    let forced_customer_id = if env_wide {
+        None
     } else {
+        resolve_caller_customer_id(&mut conn, &a).await
+    };
+    let sql = if env_wide {
         format!(
             "SELECT {CARDHOLDER_COLUMN_LIST} FROM cardholders WHERE status = 'active' ORDER BY created_at DESC LIMIT 100"
         )
+    } else {
+        format!(
+            "SELECT {CARDHOLDER_COLUMN_LIST} FROM cardholders WHERE status = 'active' AND customer_id = $1 ORDER BY created_at DESC LIMIT 100"
+        )
     };
     let q = sqlx::query(&sql);
-    let q = if a.is_holder() {
-        q.bind(forced_customer_id)
-    } else {
+    let q = if env_wide {
         q
+    } else {
+        q.bind(forced_customer_id)
     };
     let rows = q.fetch_all(&mut *conn).await.map_err(err_db)?;
     Ok(Json(rows.iter().map(row_to_cardholder).collect()))
@@ -4429,9 +4446,9 @@ pub async fn get_cardholder(
         .fetch_one(&mut *conn)
         .await
         .map_err(err_db)?;
-    // Defence-in-depth (§4.3c): holder callers can only see their own
-    // cardholders.
-    if a.is_holder() {
+    // Defence-in-depth (§4.3c): a holder caller can only see its own
+    // cardholders. Env admins (the console operator) are not holders.
+    if !cardholders_env_wide(&a) {
         let row_customer_id: Uuid = row.get("customer_id");
         let caller_customer_id = resolve_caller_customer_id(&mut conn, &a).await;
         if Some(row_customer_id) != caller_customer_id {

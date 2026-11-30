@@ -210,26 +210,31 @@ CREATE TABLE IF NOT EXISTS payments.cardholders (
 
 -- Idempotent migration for upgraded databases: TEXT → UUID FK.
 -- 1. Drop the old payments.enable_rls policies (they reference the old column
--- Holder-scoped RLS (§4.3c; Option A revision) - ALL human callers see only
--- their own cardholders. `holder:view-all` is M2M-ONLY: the branch is gated
--- on token_tp = 'm2m' (staff access goes through CIBA delegation, §4.3f).
--- The customer binding is by value (customer_id, resolved via Ledger's
--- public API at write time) - the holder subquery reads the caller's
--- customer id from the tenant context (set_tenant_context stamps it from
--- the verified token claims); no cross-schema read.
+-- Holder-scoped RLS (§4.3c; Option A revision) - human CUSTOMERS see only
+-- their own cardholders; the console OPERATOR (a staff user token) sees all
+-- cardholders in the env. Two staff paths are admitted:
+--   * `sentin8:sys:env:admin` - the env operator (the Bank8:Admin console),
+--     env-locked to the token's own env. This is the everyday operator and,
+--     unlike `holder:view-all`, does NOT rely on an M2M token type.
+--   * `holder:view-all` gated on token_tp = 'm2m' - service/machine callers
+--     (staff-humans used to be funnelled through CIBA delegation, §4.3f).
+-- The customer binding is by value (customer_id) - the holder subquery reads
+-- the caller's customer id from the tenant context; no cross-schema read.
 ALTER TABLE payments.cardholders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payments.cardholders FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS cardholders_select ON payments.cardholders;
 CREATE POLICY cardholders_select ON payments.cardholders FOR SELECT USING (
             sentin8_context_initialized()
             AND (
-                (sentin8_has_scope('holder:view-all') = FALSE
+                (sentin8_has_scope('sentin8:holder:view-all') = FALSE
                     AND env_id = sentin8_current_env_id()
                     AND customer_id IN (
                       SELECT id FROM ledger.customers
                       WHERE sentin8_auth_user_id = sentin8_current_sentin8_auth_user_id()
                     ))
-                OR (sentin8_has_scope('holder:view-all')
+                OR (sentin8_has_scope('sentin8:sys:env:admin')
+                    AND env_id = sentin8_current_env_id())
+                OR (sentin8_has_scope('sentin8:holder:view-all')
                     AND sentin8_current_token_tp() = 'm2m'
                     AND env_id = sentin8_current_env_id())
             )
