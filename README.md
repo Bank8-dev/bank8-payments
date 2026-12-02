@@ -1,7 +1,6 @@
 # Bank8:Payments - README
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](../../LICENSE)
-[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
 [![Docs](https://img.shields.io/badge/docs/read-3aa757.svg)](https://bank8.dev/docs/services/payments)
 [![Website](https://img.shields.io/badge/website-bank8.dev-1a73e8.svg)](https://bank8.dev)
 
@@ -12,7 +11,7 @@ execution to Sentin8:Flow and money movement to Bank8:Ledger.
 
 ## Summary
 
-Bank8:Payments is a Rust service owning the payments schema in the bank8
+Bank8:Payments is a service owning the payments schema in the bank8
 vertical database. It turns payment instructions into Flow workflows,
 executes scheme-specific flows (ISO 20022 message families), manages
 card lifecycle and mandates, and keeps the rule/parameter configuration
