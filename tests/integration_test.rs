@@ -31,8 +31,10 @@
 // in the real crate root, so re-including the files into THIS crate
 // cannot compile. Import through the lib instead - every module used
 // here is `pub mod` in `bank8_payments_server`.
-use bank8_payments_server::{cards, config, event_streaming, idempotency, iso8583,
-parameters, postings, routing, state_machine};
+use bank8_payments_server::{
+    cards, config, event_streaming, idempotency, iso8583, parameters, postings, routing,
+    state_machine,
+};
 
 // Re-export the sqlx macro so the modules that use `query_scalar!`-style
 // macros compile. We only exercise pure-logic paths here, but the modules
