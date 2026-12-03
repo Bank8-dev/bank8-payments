@@ -47,6 +47,14 @@ const M2M_GRANTS: &[M2mGrant] = &[
             "sentin8:bus:consume",
             "sentin8:stat:measure",
             "sentin8:cron:write",
+            // CERTFREE-4F: `/v1/logics/{id}/migrate-wasm` and the rule
+            // execution adapter present the `payments` workload certificate to
+            // Sentin8:Func (`FuncClient::with_workload_identity`). Without
+            // these scopes every migration step answers
+            // `Func HTTP error: status 403 Forbidden` and no logic can be
+            // moved onto WASM at all.
+            "sentin8:func:write",
+            "sentin8:func:execute",
         ],
     },
     // Payments emits outbox-first (the shell's 8b relay holds the bus
@@ -60,6 +68,11 @@ const M2M_GRANTS: &[M2mGrant] = &[
             "sentin8:bus:consume",
             "sentin8:stat:measure",
             "sentin8:cron:write",
+            // Same grant as `bank8:payments` above: the func client is built
+            // with the SHORT workload name and the gate looks up the exact
+            // client_name.
+            "sentin8:func:write",
+            "sentin8:func:execute",
         ],
     },
     // CERTFREE-8V: the payments→ledger posting proxy workload - the
