@@ -325,19 +325,31 @@ impl CardEncryption {
 // ── Story - Card activation/deactivation ────────────────────────
 
 /// Activate a card - transition to `Active`.
-pub async fn activate_card(conn: &mut sqlx::PgConnection, env_id: Uuid, card_id: Uuid) -> Result<(), String> {
+pub async fn activate_card(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    card_id: Uuid,
+) -> Result<(), String> {
     transition_card_state(conn, env_id, card_id, CardState::Active).await?;
     Ok(())
 }
 
 /// Freeze a card - transition to `Suspended`.
-pub async fn freeze_card(conn: &mut sqlx::PgConnection, env_id: Uuid, card_id: Uuid) -> Result<(), String> {
+pub async fn freeze_card(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    card_id: Uuid,
+) -> Result<(), String> {
     transition_card_state(conn, env_id, card_id, CardState::Suspended).await?;
     Ok(())
 }
 
 /// Unfreeze a card - transition from `Suspended` to `Active`.
-pub async fn unfreeze_card(conn: &mut sqlx::PgConnection, env_id: Uuid, card_id: Uuid) -> Result<(), String> {
+pub async fn unfreeze_card(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    card_id: Uuid,
+) -> Result<(), String> {
     let from = load_card_state(conn, card_id).await?;
     if from != CardState::Suspended {
         return Err(format!(
@@ -1063,7 +1075,10 @@ pub async fn change_pin(
     // verify the old hash against. Without this, `change_pin` incremented the
     // attempt counter instead of storing the PIN, and three "sets" SUSPENDED
     // the card.
-    let has_pin = stored_hash.as_deref().map(|h| !h.is_empty()).unwrap_or(false);
+    let has_pin = stored_hash
+        .as_deref()
+        .map(|h| !h.is_empty())
+        .unwrap_or(false);
     let matches = if has_pin {
         stored_hash.as_deref() == Some(old_pin_hash)
     } else {

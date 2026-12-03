@@ -26,32 +26,13 @@
 // pure-logic seams. Silence the resulting dead-code warnings here.
 #![allow(dead_code)]
 
-// Pull in the source modules. Because payments is a binary crate with
-// no library target, we use the `#[path]` attribute to compile the relevant
-// modules into this integration test binary.
-#[path = "../src/cards.rs"]
-mod cards;
-#[path = "../src/idempotency.rs"]
-mod idempotency;
-#[path = "../src/iso8583.rs"]
-mod iso8583;
-#[path = "../src/parameters.rs"]
-mod parameters;
-#[path = "../src/payment_context.rs"]
-mod payment_context;
-#[path = "../src/payment_matching.rs"]
-mod payment_matching;
-#[path = "../src/routing.rs"]
-mod routing;
-#[path = "../src/state_machine.rs"]
-mod state_machine;
-// Pure-logic modules with no DB/axum dependency:
-#[path = "../src/config.rs"]
-mod config;
-#[path = "../src/event_streaming.rs"]
-mod event_streaming;
-#[path = "../src/postings.rs"]
-mod postings;
+// The `#[path]` re-include pattern predates the lib target: the modules
+// reference `crate::handlers` (tenant-context helpers), which only exists
+// in the real crate root, so re-including the files into THIS crate
+// cannot compile. Import through the lib instead - every module used
+// here is `pub mod` in `bank8_payments_server`.
+use bank8_payments_server::{cards, config, event_streaming, idempotency, iso8583,
+parameters, postings, routing, state_machine};
 
 // Re-export the sqlx macro so the modules that use `query_scalar!`-style
 // macros compile. We only exercise pure-logic paths here, but the modules
