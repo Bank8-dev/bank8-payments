@@ -255,6 +255,7 @@ Internal (M2M proxy-back, the Flow contract):
 | `POST /v1/internal/steps/execute` | Sentin8:Flow | domain step functions (MatchPaymentInstrument, Sentin8CorePostings, scheme calls, …) - step-5-gated, env from workflow |
 | `GET/PATCH /v1/internal/instructions/{id}` | Flow / embedded worker | guarded state reads/updates |
 | `GET /v1/internal/{payments,payment-instruments,account-links,parameters,rules,integrations}/{id}` | Flow steps | data access for step execution |
+| `GET /v1/internal/cards/{id}` / `GET /v1/internal/cards/{id}/velocity` | a composed credit-decision workload | instrument lookup, and the authorization-decision inputs in one read: lifecycle state + LVT/ATC counters. Reads only - no authorization policy lives here; the decision is the caller's product |
 | `POST /v1/internal/authorisations/expire` | Cron/scheme callbacks | authorisation expiry sweep |
 
 Admin/SDUI: `/v1/admin/ui/{page}` + `/v1/admin/{resource}` (policy-sets/

@@ -591,6 +591,51 @@ pub async fn get_lvt_status(pool: &sqlx::PgPool, card_id: Uuid) -> Result<LvtSta
 
 // ── Story - ATC (Application Transaction Counter) ───────────────
 
+/// The authorization-decision inputs for one card, in one read: the
+/// lifecycle state plus the velocity counters. A composed credit-decision
+/// service checks exactly this shape before deciding an authorization -
+/// instrument usability (state) and velocity (LVT/ATC) - so one query
+/// serves the hot path instead of three.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CardVelocityStatus {
+    pub card_id: Uuid,
+    /// The lifecycle state (`Active` may authorise; anything else may not).
+    pub status: String,
+    /// Low-Value Transaction counter: authorisations since the last reset.
+    pub lvt_counter: i32,
+    /// Low-Value Transaction accumulator: the summed amounts since reset.
+    pub lvt_accumulator: rust_decimal::Decimal,
+    /// Application Transaction Counter: monotone per-card transaction count.
+    pub atc_counter: i32,
+}
+
+/// Read the card's state and velocity counters in one query.
+///
+/// # Errors
+/// `Err` (with "card not found") when the card id does not exist - the
+/// caller surfaces it as a 404; never invents a zeroed status for an
+/// unknown instrument.
+pub async fn get_velocity_status(
+    conn: &mut sqlx::PgConnection,
+    card_id: Uuid,
+) -> Result<CardVelocityStatus, String> {
+    let row = sqlx::query(
+        "SELECT id, status, lvt_counter, lvt_accumulator, atc_counter FROM cards WHERE id = $1",
+    )
+    .bind(card_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("card {card_id} not found"))?;
+    Ok(CardVelocityStatus {
+        card_id: row.get("id"),
+        status: row.get("status"),
+        lvt_counter: row.get("lvt_counter"),
+        lvt_accumulator: row.get("lvt_accumulator"),
+        atc_counter: row.get("atc_counter"),
+    })
+}
+
 /// Increment the ATC counter by 1 and return the new value.
 pub async fn increment_atc(pool: &sqlx::PgPool, card_id: Uuid) -> Result<i32, String> {
     let row = sqlx::query(

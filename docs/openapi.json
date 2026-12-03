@@ -5162,6 +5162,47 @@
         "security": []
       }
     },
+    "/v1/internal/cards/{id}/velocity": {
+      "get": {
+        "tags": [
+          "payments-internal"
+        ],
+        "summary": "`GET /v1/internal/cards/{id}/velocity` - the authorization-decision\ninputs for one card in one read: lifecycle state + LVT/ATC counters.",
+        "description": "A composed credit-decision service calls this under its own workload\nidentity before deciding an authorization: the instrument must be\n`active` and the velocity counters are the inputs to its own limits.\nThis endpoint decides nothing - reads only; the decision is the\ncaller's product (the design keeps no authorization policy here).",
+        "operationId": "get_card_velocity_internal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Card id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Card state + velocity counters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardVelocityStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "404": {
+            "description": "Card not found"
+          }
+        },
+        "security": []
+      }
+    },
     "/v1/internal/files/debatch": {
       "post": {
         "tags": [
@@ -9033,6 +9074,41 @@
           }
         }
       },
+      "CardVelocityStatus": {
+        "type": "object",
+        "description": "The authorization-decision inputs for one card, in one read: the\nlifecycle state plus the velocity counters. A composed credit-decision\nservice checks exactly this shape before deciding an authorization -\ninstrument usability (state) and velocity (LVT/ATC) - so one query\nserves the hot path instead of three.",
+        "required": [
+          "card_id",
+          "status",
+          "lvt_counter",
+          "lvt_accumulator",
+          "atc_counter"
+        ],
+        "properties": {
+          "atc_counter": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Application Transaction Counter: monotone per-card transaction count."
+          },
+          "card_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "lvt_accumulator": {
+            "type": "string",
+            "description": "Low-Value Transaction accumulator: the summed amounts since reset."
+          },
+          "lvt_counter": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Low-Value Transaction counter: authorisations since the last reset."
+          },
+          "status": {
+            "type": "string",
+            "description": "The lifecycle state (`Active` may authorise; anything else may not)."
+          }
+        }
+      },
       "CardholderResponse": {
         "type": "object",
         "required": [
@@ -10645,7 +10721,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "`numeric` in the schema. Decoding this as `String` panics the request\ntask with `ColumnDecode { mismatched types }`, which the proxy surfaces\nto the caller as a 502, so it must stay a Decimal."
           },
           "created_at": {
             "type": "string",
@@ -11648,6 +11725,387 @@
           }
         }
       },
+      "RemoveAccountRangesRequest": {
+        "type": "object",
+        "required": [
+          "account_ranges"
+        ],
+        "properties": {
+          "account_ranges": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "RepairInstructionRequest": {
+        "type": "object",
+        "properties": {
+          "corrected_input": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Value"
+              }
+            ]
+          }
+        }
+      },
+      "RepairRequest": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "description": "Optional updated input for the instruction."
+          },
+          "rewind_to": {
+            "type": "integer",
+            "description": "Step index to rewind to (0 = restart from beginning).",
+            "minimum": 0
+          }
+        }
+      },
+      "ResourceIdAck": {
+        "type": "object",
+        "description": "Generic resource mutation acknowledgement (`status` reflects the new state).",
+        "required": [
+          "id",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The affected resource id."
+          },
+          "status": {
+            "type": "string",
+            "description": "The resulting status."
+          }
+        }
+      },
+      "ResourceVersionResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "parent_id",
+          "version",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "parent_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RoleViewResponse": {
+        "type": "object",
+        "required": [
+          "name",
+          "scopes"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "RuleResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "rule_type",
+          "expression",
+          "action",
+          "status",
+          "version",
+          "expected_parameters",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "active_version_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expected_parameters": {},
+          "expression": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "rule_type": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "RuleSetResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "status",
+          "version",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "RuleVersionResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "rule_id",
+          "version",
+          "implementation",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "implementation": {
+            "type": "string"
+          },
+          "rule_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "SandboxSimulateRequest": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "card_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "currency": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instruction_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SandboxSimulationResponse": {
+        "type": "object",
+        "description": "Sandbox simulation state is request-scoped: the handler synthesises a\nplausible result and records it in sandbox_simulations for\ndebugging. No real scheme/issuer side effects occur.",
+        "required": [
+          "id",
+          "simulation_type",
+          "input",
+          "result",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input": {
+            "$ref": "#/components/schemas/Value"
+          },
+          "result": {
+            "$ref": "#/components/schemas/Value"
+          },
+          "simulation_type": {
+            "type": "string"
+          }
+        }
+      },
+      "ScheduleTriggerResponse": {
+        "type": "object",
+        "required": [
+          "schedule_id",
+          "instruction_id",
+          "status"
+        ],
+        "properties": {
+          "instruction_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "schedule_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ScheduledPaymentResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "account_id",
+          "amount",
+          "currency",
+          "schedule_type",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "amount": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "next_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "schedule_type": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
       "SduiWidget": {
         "oneOf": [
           {
@@ -12051,387 +12509,6 @@
             }
           }
         ]
-      },
-      "RemoveAccountRangesRequest": {
-        "type": "object",
-        "required": [
-          "account_ranges"
-        ],
-        "properties": {
-          "account_ranges": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "RepairInstructionRequest": {
-        "type": "object",
-        "properties": {
-          "corrected_input": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/Value"
-              }
-            ]
-          }
-        }
-      },
-      "RepairRequest": {
-        "type": "object",
-        "properties": {
-          "input": {
-            "description": "Optional updated input for the instruction."
-          },
-          "rewind_to": {
-            "type": "integer",
-            "description": "Step index to rewind to (0 = restart from beginning).",
-            "minimum": 0
-          }
-        }
-      },
-      "ResourceIdAck": {
-        "type": "object",
-        "description": "Generic resource mutation acknowledgement (`status` reflects the new state).",
-        "required": [
-          "id",
-          "status"
-        ],
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "The affected resource id."
-          },
-          "status": {
-            "type": "string",
-            "description": "The resulting status."
-          }
-        }
-      },
-      "ResourceVersionResponse": {
-        "type": "object",
-        "required": [
-          "id",
-          "parent_id",
-          "version",
-          "status",
-          "created_at"
-        ],
-        "properties": {
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "parent_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "status": {
-            "type": "string"
-          },
-          "version": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
-      },
-      "RoleViewResponse": {
-        "type": "object",
-        "required": [
-          "name",
-          "scopes"
-        ],
-        "properties": {
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "name": {
-            "type": "string"
-          },
-          "scopes": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "RuleResponse": {
-        "type": "object",
-        "required": [
-          "id",
-          "name",
-          "rule_type",
-          "expression",
-          "action",
-          "status",
-          "version",
-          "expected_parameters",
-          "created_at",
-          "updated_at"
-        ],
-        "properties": {
-          "action": {
-            "type": "string"
-          },
-          "active_version_id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "uuid"
-          },
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "expected_parameters": {},
-          "expression": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "name": {
-            "type": "string"
-          },
-          "rule_type": {
-            "type": "string"
-          },
-          "status": {
-            "type": "string"
-          },
-          "updated_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "version": {
-            "type": "integer",
-            "format": "int32"
-          }
-        }
-      },
-      "RuleSetResponse": {
-        "type": "object",
-        "required": [
-          "id",
-          "name",
-          "status",
-          "version",
-          "created_at",
-          "updated_at"
-        ],
-        "properties": {
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "name": {
-            "type": "string"
-          },
-          "status": {
-            "type": "string"
-          },
-          "updated_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "version": {
-            "type": "integer",
-            "format": "int32"
-          }
-        }
-      },
-      "RuleVersionResponse": {
-        "type": "object",
-        "required": [
-          "id",
-          "rule_id",
-          "version",
-          "implementation",
-          "status",
-          "created_at"
-        ],
-        "properties": {
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "implementation": {
-            "type": "string"
-          },
-          "rule_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "status": {
-            "type": "string"
-          },
-          "version": {
-            "type": "integer",
-            "format": "int32"
-          }
-        }
-      },
-      "SandboxSimulateRequest": {
-        "type": "object",
-        "properties": {
-          "amount": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "card_id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "uuid"
-          },
-          "currency": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "instruction_id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "uuid"
-          },
-          "outcome": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
-      },
-      "SandboxSimulationResponse": {
-        "type": "object",
-        "description": "Sandbox simulation state is request-scoped: the handler synthesises a\nplausible result and records it in sandbox_simulations for\ndebugging. No real scheme/issuer side effects occur.",
-        "required": [
-          "id",
-          "simulation_type",
-          "input",
-          "result",
-          "created_at"
-        ],
-        "properties": {
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "input": {
-            "$ref": "#/components/schemas/Value"
-          },
-          "result": {
-            "$ref": "#/components/schemas/Value"
-          },
-          "simulation_type": {
-            "type": "string"
-          }
-        }
-      },
-      "ScheduleTriggerResponse": {
-        "type": "object",
-        "required": [
-          "schedule_id",
-          "instruction_id",
-          "status"
-        ],
-        "properties": {
-          "instruction_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "schedule_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "status": {
-            "type": "string"
-          }
-        }
-      },
-      "ScheduledPaymentResponse": {
-        "type": "object",
-        "required": [
-          "id",
-          "account_id",
-          "amount",
-          "currency",
-          "schedule_type",
-          "status",
-          "created_at"
-        ],
-        "properties": {
-          "account_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "amount": {
-            "type": "string"
-          },
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "currency": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "next_run_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "date-time"
-          },
-          "schedule_type": {
-            "type": "string"
-          },
-          "status": {
-            "type": "string"
-          }
-        }
       },
       "SearchRecordsRequest": {
         "type": "object",

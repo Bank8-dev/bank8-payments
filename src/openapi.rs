@@ -194,6 +194,7 @@ use crate::templates;
         handlers::get_calendar_internal,
         handlers::get_cardholder_internal,
         handlers::get_card_internal,
+        handlers::get_card_velocity_internal,
         handlers::get_instruction_internal,
         handlers::get_integration_internal,
         handlers::get_mandate_internal,

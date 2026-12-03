@@ -465,6 +465,10 @@ pub fn routes(
         )
         .route("/v1/internal/cards/{id}", get(handlers::get_card_internal))
         .route(
+            "/v1/internal/cards/{id}/velocity",
+            get(handlers::get_card_velocity_internal),
+        )
+        .route(
             "/v1/internal/cardholders/{id}",
             get(handlers::get_cardholder_internal),
         )

@@ -6119,6 +6119,47 @@ pub async fn get_card_internal(
         .map_err(err_db)?;
     Ok(Json(row_to_card(&row)))
 }
+
+#[utoipa::path(
+    get,
+    path = "/v1/internal/cards/{id}/velocity",
+    params(("id" = Uuid, Path, description = "Card id")),
+    responses(
+        (status = 200, description = "Card state + velocity counters", body = crate::cards::CardVelocityStatus),
+        (status = 401, description = "Not authenticated"),
+        (status = 404, description = "Card not found"),
+    ),
+    security(),
+    tag = "payments-internal",
+)]
+
+/// `GET /v1/internal/cards/{id}/velocity` - the authorization-decision
+/// inputs for one card in one read: lifecycle state + LVT/ATC counters.
+///
+/// A composed credit-decision service calls this under its own workload
+/// identity before deciding an authorization: the instrument must be
+/// `active` and the velocity counters are the inputs to its own limits.
+/// This endpoint decides nothing - reads only; the decision is the
+/// caller's product (the design keeps no authorization policy here).
+pub async fn get_card_velocity_internal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<crate::cards::CardVelocityStatus>, (StatusCode, String)> {
+    let a = require_internal_caller(&state, &headers).await?;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, a.env_id()).await;
+    let status = crate::cards::get_velocity_status(&mut conn, id)
+        .await
+        .map_err(|e| {
+            if e.contains("not found") {
+                (StatusCode::NOT_FOUND, e)
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, e)
+            }
+        })?;
+    Ok(Json(status))
+}
 #[utoipa::path(
     get,
     path = "/v1/internal/cardholders/{id}",
