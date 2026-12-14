@@ -308,6 +308,18 @@ pub fn routes(
             "/v1/cards/{id}",
             get(handlers::get_card).patch(handlers::update_card),
         )
+        // A card's clear details, journaled on every reveal (owner only).
+        .route("/v1/cards/{id}/reveal", post(handlers::reveal_card))
+        // The card's in-app forms: the twin of a physical card, and a
+        // standalone digital card.
+        .route(
+            "/v1/cards/{id}/digital-twin",
+            post(handlers::issue_digital_twin),
+        )
+        .route(
+            "/v1/cards/digital",
+            post(handlers::issue_standalone_digital),
+        )
         // Card operations - encrypted sessions, PIN (Story )
         .route(
             "/v1/cards/{id}/encrypted-session",

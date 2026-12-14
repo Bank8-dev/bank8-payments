@@ -11,6 +11,7 @@ use std::sync::Arc;
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -113,6 +114,57 @@ async fn resolve_caller_customer_id(
 /// this is the service-layer mirror, not the only gate.
 fn cardholders_env_wide(auth: &crate::auth::AuthContext) -> bool {
     !auth.is_holder() || auth.claims.is_env_admin()
+}
+
+/// Whether the caller may see ALL cards in the environment.
+///
+/// `cards` row security scopes by ENVIRONMENT only, not by cardholder (the
+/// `cardholders` policy is holder-scoped; the `cards` one is not), so a
+/// plain customer in the environment could read every card row. That is
+/// tolerable for the masked list, and NOT for a card's details: the most
+/// sensitive read in the service binds the card to its owner explicitly.
+fn cards_env_wide(auth: &crate::auth::AuthContext) -> bool {
+    cardholders_env_wide(auth)
+}
+
+/// Bind a card to its OWNER for a holder caller: resolves the caller's
+/// customer and requires the card's cardholder to belong to that customer.
+/// Returns `Ok(true)` when the caller may see every card, `Ok(false)` when
+/// the card is the caller's own, and an error when it belongs to someone
+/// else. Staff (environment-wide callers) always pass.
+///
+/// The answer to "someone else's card" is NOT FOUND, not FORBIDDEN: a
+/// forbidden answer confirms the card exists, which is itself a disclosure.
+async fn require_own_card(
+    conn: &mut sqlx::PgConnection,
+    auth: &crate::auth::AuthContext,
+    card_id: Uuid,
+) -> Result<(), (StatusCode, String)> {
+    if cards_env_wide(auth) {
+        return Ok(());
+    }
+    let Some(customer_id) = resolve_caller_customer_id(conn, auth).await else {
+        // A holder with no customer record owns no card.
+        return Err((StatusCode::NOT_FOUND, "card not found".into()));
+    };
+    let owned: Option<uuid::Uuid> = sqlx::query_scalar(
+        r#"SELECT c.id
+             FROM cards c
+             JOIN cardholders h ON h.id = c.cardholder_id
+            WHERE c.id = $1 AND c.env_id = $2 AND h.customer_id = $3
+            LIMIT 1"#,
+    )
+    .bind(card_id)
+    .bind(auth.env_id())
+    .bind(customer_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(err_db)?;
+    if owned.is_some() {
+        Ok(())
+    } else {
+        Err((StatusCode::NOT_FOUND, "card not found".into()))
+    }
 }
 
 // ── Types ───────────────────────────────────────────────────────────────
@@ -4461,7 +4513,7 @@ pub async fn get_cardholder(
 // ── Cards ──────────────────────────────────────────────────────────────
 
 const CARD_COLUMN_LIST: &str =
-    "id, cardholder_id, card_product_id, pan_last_digits, status, expiry_date, card_type, created_at";
+    "id, cardholder_id, card_product_id, pan_last_digits, status, expiry_date, card_type, form_factor, twin_of_card_id, created_at";
 
 fn row_to_card(row: &sqlx::postgres::PgRow) -> CardResponse {
     CardResponse {
@@ -4472,6 +4524,17 @@ fn row_to_card(row: &sqlx::postgres::PgRow) -> CardResponse {
         status: row.get("status"),
         expiry_date: row.get("expiry_date"),
         card_type: row.get("card_type"),
+        // A row written before the form factor existed reads as a plain
+        // digital card, which is what it was.
+        form_factor: row
+            .try_get::<Option<String>, _>("form_factor")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "digital".to_string()),
+        twin_of_card_id: row
+            .try_get::<Option<Uuid>, _>("twin_of_card_id")
+            .ok()
+            .flatten(),
         created_at: row.get("created_at"),
     }
 }
@@ -4485,6 +4548,10 @@ pub struct CardResponse {
     pub status: String,
     pub expiry_date: Option<String>,
     pub card_type: String,
+    /// The card's form: `physical`, `digital`, or `digital_twin`.
+    pub form_factor: String,
+    /// For a digital twin, the physical card it is the twin of.
+    pub twin_of_card_id: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -4597,13 +4664,19 @@ pub async fn create_card(
     });
     let encrypted_pan: Option<String> = match &req.pan {
         Some(pan) => {
-            // The PAN key comes from the platform's KMS/HSM boundary, never
-            // from a value minted on the request path. Absent a configured
-            // key the store fails closed (no PAN is persisted unprotected).
-            match crate::config::card_pan_key() {
-                Some(key) => crate::cards::CardEncryption::encrypt_pan(pan, &key).ok(),
-                None => {
-                    tracing::error!("card PAN key is not configured - refusing to store a PAN");
+            // The key is resolved from the platform secret store by reference,
+            // never taken from a value on the request path. The lock spans the
+            // first-use decision, so the key is created once per environment.
+            match crate::cards::take_card_key_lock(&mut *conn).await {
+                Ok(()) => match crate::cards::card_pan_key().await {
+                    Ok(key) => crate::cards::CardEncryption::encrypt_pan(pan, &key).ok(),
+                    Err(reason) => {
+                        tracing::error!(reason = %reason, "card key unavailable - refusing to store a PAN");
+                        None
+                    }
+                },
+                Err(reason) => {
+                    tracing::error!(reason = %reason, "card key lock failed - refusing to store a PAN");
                     None
                 }
             }
@@ -4712,7 +4785,11 @@ pub async fn get_card(
     )
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    // The extended context plus an explicit ownership check: `cards` row
+    // security scopes by ENVIRONMENT only, so the service layer binds a
+    // single card to its owner (staff with environment-wide access pass).
+    set_tenant_context_ext(&mut conn, &a).await;
+    require_own_card(&mut conn, &a, id).await?;
     let sql = format!("SELECT {CARD_COLUMN_LIST} FROM cards WHERE id = $1");
     let row = sqlx::query(&sql)
         .bind(id)
@@ -4720,6 +4797,323 @@ pub async fn get_card(
         .await
         .map_err(err_db)?;
     Ok(Json(row_to_card(&row)))
+}
+
+/// `POST /v1/cards/{id}/reveal` - show a card's number, expiry and security
+/// code, and record that it was shown.
+///
+/// A POST, not a GET: the reveal has a side effect (a journal row) and
+/// returns the most sensitive value the bank holds, so it is never cached,
+/// never pre-fetched, and never repeated by a replay. The caller must own
+/// the card: a customer sees their own cards only, and a card that belongs
+/// to someone else answers NOT FOUND, never FORBIDDEN (a forbidden answer
+/// would confirm that the card exists).
+///
+/// The journal row commits in the SAME transaction as the read it
+/// describes, so a successful reveal is never missing its record. It holds
+/// the masked number only.
+#[utoipa::path(
+    post,
+    path = "/v1/cards/{id}/reveal",
+    params(("id" = Uuid, Path, description = "Card ID")),
+    responses(
+        (status = 200, description = "The card's clear details", body = crate::cards::RevealedCardDetails),
+        (status = 404, description = "Card not found, or not the caller's"),
+        (status = 409, description = "The card holds no stored details"),
+        (status = 503, description = "Details cannot be revealed right now (no key, or the stored value does not decrypt)"),
+        (status = 403, description = "Missing bank8:payments:cards:read scope"),
+    ),
+    security(("bank8:payments:cards:read" = [])),
+    tag = "payments",
+)]
+pub async fn reveal_card(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    // The EXTENDED context: it carries the caller's auth user id, which the
+    // holder-scoped `cardholders` rule and the ownership check depend on.
+    set_tenant_context_ext(&mut conn, &a).await;
+    require_own_card(&mut conn, &a, id).await?;
+
+    let correlation_id = headers
+        .get("x-sentin8-correlation-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let actor = crate::cards::RevealActor {
+        subject: a.subject(),
+        subject_type: a.claims.token_tp.clone(),
+    };
+    let details = crate::cards::reveal_card_details(
+        &mut conn,
+        a.env_id(),
+        id,
+        &actor,
+        correlation_id.as_deref(),
+    )
+    .await
+    .map_err(|e| match e {
+        crate::cards::RevealError::NotFound => {
+            (StatusCode::NOT_FOUND, "card not found".to_string())
+        }
+        crate::cards::RevealError::NotStored => (
+            StatusCode::CONFLICT,
+            "this card has no stored details to reveal".to_string(),
+        ),
+        crate::cards::RevealError::Unavailable(reason) => {
+            tracing::error!(card = %id, reason = %reason, "card details unavailable");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "card details cannot be revealed right now".to_string(),
+            )
+        }
+        crate::cards::RevealError::Db(reason) => {
+            tracing::error!(card = %id, reason = %reason, "card reveal journal write failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "journal write failed".to_string(),
+            )
+        }
+    })?;
+    conn.commit().await.map_err(err_db)?;
+    // Never cached, by anyone: the value is for this response only.
+    let mut response = axum::Json(details).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+/// The body of a standalone digital card issue request.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct IssueDigitalCardRequest {
+    /// The cardholder the card belongs to.
+    pub cardholder_id: Uuid,
+    #[serde(default)]
+    pub card_product_id: Option<Uuid>,
+    /// The full card number. It is encrypted before it is stored.
+    pub pan: String,
+    /// The expiry.
+    #[serde(default)]
+    pub expiry_date: Option<String>,
+}
+
+/// Record that a card was issued, in the journal and the outbox.
+///
+/// Runs on the caller's transaction, so the record commits with the card.
+async fn record_card_issued(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    card_id: Uuid,
+    form: crate::cards::CardForm,
+    subject: &str,
+    subject_type: &str,
+) -> Result<(), String> {
+    sqlx::query(
+        r#"INSERT INTO audit_journal
+             (id, env_id, action, target_resource_type, target_resource_id,
+              actor_user_id, actor_subject_type, severity, details)
+           VALUES ($1, $2, 'card.issued', 'card', $3, $4, $5, 'info', $6)"#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(env_id)
+    .bind(card_id.to_string())
+    .bind(subject)
+    .bind(subject_type)
+    .bind(serde_json::json!({ "card_id": card_id, "form_factor": form.as_str() }).to_string())
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// `POST /v1/cards/{id}/digital-twin` - issue the in-app twin of a physical
+/// card.
+///
+/// The twin is the same card seen in the app: it shares the physical card's
+/// number and expiry, copied while still encrypted, so the number is never
+/// in clear on this path. One physical card has one twin; asking again
+/// answers CONFLICT rather than creating a second. The caller must be able
+/// to act for the card's cardholder.
+#[utoipa::path(
+    post,
+    path = "/v1/cards/{id}/digital-twin",
+    params(("id" = Uuid, Path, description = "The PHYSICAL card's id")),
+    responses(
+        (status = 201, description = "The twin", body = CardResponse),
+        (status = 404, description = "Card not found"),
+        (status = 409, description = "Not a physical card, it already has a twin, or it has no stored details"),
+        (status = 403, description = "Missing bank8:payments:cards:write scope"),
+    ),
+    security(("bank8:payments:cards:write" = [])),
+    tag = "payments",
+)]
+pub async fn issue_digital_twin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<CardResponse>), (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
+    )
+    .await?;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context_ext(&mut conn, &a).await;
+    // The caller may act only for a card they can already see.
+    require_own_card(&mut conn, &a, id).await?;
+
+    let twin_id = crate::cards::issue_digital_twin(&mut conn, a.env_id(), id)
+        .await
+        .map_err(|e| match e {
+            crate::cards::TwinError::NotFound => (StatusCode::NOT_FOUND, e.to_string()),
+            crate::cards::TwinError::Db(reason) => {
+                tracing::error!(card = %id, reason = %reason, "digital twin write failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "write failed".to_string(),
+                )
+            }
+            other => (StatusCode::CONFLICT, other.to_string()),
+        })?;
+    record_card_issued(
+        &mut conn,
+        a.env_id(),
+        twin_id,
+        crate::cards::CardForm::DigitalTwin,
+        &a.subject(),
+        &a.claims.token_tp,
+    )
+    .await
+    .map_err(|reason| {
+        tracing::error!(card = %id, reason = %reason, "digital twin journal write failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "write failed".to_string(),
+        )
+    })?;
+    let row = sqlx::query(&format!(
+        "SELECT {CARD_COLUMN_LIST} FROM cards WHERE id = $1"
+    ))
+    .bind(twin_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
+    Ok((StatusCode::CREATED, Json(row_to_card(&row))))
+}
+
+/// `POST /v1/cards/digital` - issue a card that exists only in the app, for
+/// a customer who wants no plastic.
+///
+/// The card starts in `pending_creation`, like every new card, and is
+/// activated separately. With no card key configured this refuses: an
+/// unprotected card number is never stored.
+#[utoipa::path(
+    post,
+    path = "/v1/cards/digital",
+    request_body = IssueDigitalCardRequest,
+    responses(
+        (status = 201, description = "The digital card", body = CardResponse),
+        (status = 503, description = "No card key is configured"),
+        (status = 403, description = "Missing bank8:payments:cards:write scope"),
+    ),
+    security(("bank8:payments:cards:write" = [])),
+    tag = "payments",
+)]
+pub async fn issue_standalone_digital(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<IssueDigitalCardRequest>,
+) -> Result<(StatusCode, Json<CardResponse>), (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
+    )
+    .await?;
+    let pan = req.pan.trim().to_string();
+    if !(13..=19).contains(&pan.len()) || !pan.chars().all(|c| c.is_ascii_digit()) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a card number has 13 to 19 digits".into(),
+        ));
+    }
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context_ext(&mut conn, &a).await;
+    // The caller may issue only for a cardholder they already own.
+    let cardholder_customer: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT customer_id FROM cardholders WHERE id = $1 AND env_id = $2")
+            .bind(req.cardholder_id)
+            .bind(a.env_id())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(err_db)?;
+    let Some(cardholder_customer) = cardholder_customer else {
+        return Err((StatusCode::NOT_FOUND, "cardholder not found".into()));
+    };
+    if !cards_env_wide(&a) {
+        let Some(customer_id) = resolve_caller_customer_id(&mut conn, &a).await else {
+            return Err((StatusCode::NOT_FOUND, "cardholder not found".into()));
+        };
+        if customer_id != cardholder_customer {
+            return Err((StatusCode::NOT_FOUND, "cardholder not found".into()));
+        }
+    }
+
+    let card_id = crate::cards::issue_standalone_digital(
+        &mut conn,
+        a.env_id(),
+        req.cardholder_id,
+        req.card_product_id,
+        &pan,
+        req.expiry_date.as_deref(),
+    )
+    .await
+    .map_err(|reason| {
+        tracing::error!(reason = %reason, "standalone digital card refused");
+        (StatusCode::SERVICE_UNAVAILABLE, reason)
+    })?;
+    record_card_issued(
+        &mut conn,
+        a.env_id(),
+        card_id,
+        crate::cards::CardForm::Digital,
+        &a.subject(),
+        &a.claims.token_tp,
+    )
+    .await
+    .map_err(|reason| {
+        tracing::error!(card = %card_id, reason = %reason, "digital card journal write failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "write failed".to_string(),
+        )
+    })?;
+    let row = sqlx::query(&format!(
+        "SELECT {CARD_COLUMN_LIST} FROM cards WHERE id = $1"
+    ))
+    .bind(card_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
+    Ok((StatusCode::CREATED, Json(row_to_card(&row))))
 }
 #[utoipa::path(
     patch,

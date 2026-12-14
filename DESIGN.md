@@ -363,9 +363,29 @@ flowchart TD
   `unfrozen`, `created`) lets the surfaces that watch a card (notices, the
   customer app, the operator view) react without polling. A history that
   says only "when" answers none of the questions a dispute asks.
+- **A card's details are revealed to their owner only, and every reveal is
+  journaled.** `cards` row security scopes by environment, not by
+  cardholder, so the service layer binds a single card to its owner: a
+  customer may read and reveal only a card whose cardholder belongs to
+  them, and a card that belongs to someone else answers NOT FOUND, never
+  FORBIDDEN. The reveal is a POST with a journal row committed in the same
+  transaction as the read it describes, and the row holds the masked
+  number only. The response is never cached.
+- **The card key is a secret reference, never a stored value.** The
+  service holds the NAME of its card key and resolves the value from the
+  platform secret store at the moment of use, authenticated by its own
+  workload identity. No repository artifact and no plain environment
+  setting carries the key. The first use in an environment creates it,
+  under a transaction advisory lock so that a key is created once: a
+  second creation would write a new version and leave every card already
+  encrypted unreadable. An unavailable key is a refusal, never a fallback.
+- **One physical card has one digital twin.** A twin copies the physical
+  card's encrypted number without decrypting it, and a partial unique
+  index admits at most one twin per physical card.
 - Rejected defaults: shadow-writing ledger balances; per-handler scope
   checks (step 5 is the only gate); unauthenticated internal endpoints;
-  a lifecycle change with no audit row or with an unattributed actor.
+  a lifecycle change with no audit row or with an unattributed actor; a
+  card key held as a value; a reveal without a journal row.
 
 ## 9. Testing Strategy
 

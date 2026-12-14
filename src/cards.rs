@@ -195,6 +195,116 @@ pub async fn transition_card_state(
 
 // ── Card PAN protection (CAP-8) ──────────────────────────────────
 
+/// The name the card key is stored under, in each environment's secret store.
+pub const CARD_PAN_KEY_SECRET: &str = "secrets://bank8/payments/card_pan_key";
+
+/// The platform workload this service authenticates as.
+const CARD_PAN_KEY_WORKLOAD: &str = "bank8_payments";
+
+/// Resolve the card PAN encryption key for an environment.
+///
+/// The key lives in the platform secret store and is reached only by
+/// reference: this service holds the NAME, never the value, so no repository
+/// artifact and no plain environment setting carries it. The value is
+/// resolved at the moment of use, authenticated by this service's own
+/// certificate, and every read is recorded in the secret's reveal trail.
+///
+/// The FIRST use in an environment creates the key: a fresh random value is
+/// generated, stored by reference, and then resolved like any other. The
+/// store call is bound to the environment this service is acting in, which is
+/// the only place the key may be created.
+///
+/// Creating the key is guarded by a transaction-level advisory lock, so two
+/// first uses cannot race: a racing second create would write a NEW VERSION
+/// of the key and make every card already encrypted under the first version
+/// unreadable. The lock is taken by the caller, on its own connection, and
+/// held for the whole first-use decision.
+/// Any other failure is a refusal: an unavailable key never falls back to a
+/// weaker one.
+pub async fn card_pan_key() -> Result<Vec<u8>, String> {
+    use sentin8::auth::secrets as secrets;
+
+    let base_url = secrets::secrets_base_url();
+    match secrets::resolve_credential_as(CARD_PAN_KEY_SECRET, CARD_PAN_KEY_WORKLOAD, &base_url)
+        .await
+    {
+        Ok(value) => value
+            .into_string()
+            .map(|k| k.into_bytes())
+            .map_err(|e| format!("card key encoding: {e}")),
+        Err(secrets::SecretError::NotFound(_)) => {
+            // First use in this environment: create the key, then read it
+            // back through the same audited path.
+            let fresh = new_key_material();
+            let certificate = sentin8::auth::m2m::ensure_workload_certificate(
+                &sentin8_auth_issuer(),
+                CARD_PAN_KEY_WORKLOAD,
+                &sentin8::auth::m2m::platform_ca_path(),
+            )
+            .await
+            .map_err(|e| format!("secrets identity: {e}"))?;
+            let client = secrets::client::SecretsClient::with_workload_identity(
+                base_url.as_str(),
+                &certificate.ca_cert_path,
+                &certificate.cert_path,
+                &certificate.key_path,
+            )?;
+            client
+                .put(
+                    "bank8/payments/card_pan_key",
+                    &fresh,
+                    "Card number encryption key for the payments service",
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            secrets::resolve_credential_as(CARD_PAN_KEY_SECRET, CARD_PAN_KEY_WORKLOAD, &base_url)
+                .await
+                .and_then(|v| v.into_string())
+                .map(|k| k.into_bytes())
+                .map_err(|e| format!("card key read-back: {e}"))
+              }
+              Err(other) => Err(format!("card key unavailable: {other}")),
+          }
+    }
+fn new_key_material() -> String {
+    use rand::RngCore as _;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Take the advisory lock that serialises the card key's first use.
+///
+/// The lock is per environment (one key lives in each), and is held by the
+/// caller's transaction: it is released automatically when that transaction
+/// commits or rolls back, so a failed request cannot leave it held. A second
+/// first-use waits until the first has finished, then finds the key already
+/// stored and resolves it instead of creating a new version.
+pub async fn take_card_key_lock(conn: &mut sqlx::PgConnection) -> Result<(), String> {
+    let env_tag: i64 = sqlx::query_scalar("SELECT hashtext(sentin8_current_env_id()::text)")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(env_tag)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The platform auth issuer this deployment derives its hostnames from.
+fn sentin8_auth_issuer() -> String {
+    if let Ok(issuer) = std::env::var("SENTIN8_AUTH_ISSUER") {
+        if !issuer.is_empty() {
+            return issuer;
+        }
+    }
+    let domain =
+        std::env::var("SENTIN8_DOMAIN").unwrap_or_else(|_| "local.sentin8.dev".to_string());
+    format!("https://auth.ops.sys.{domain}")
+}
+
 /// Card PAN protection: authenticated encryption, never obfuscation.
 ///
 /// A PAN is the single most sensitive value the bank holds, so it is
@@ -1535,6 +1645,355 @@ pub fn call_outseer_risk_analysis(
     })
 }
 
+// ── Card details reveal (BRD-4) ──────────────────────────────────────────
+
+/// A card's clear details, returned exactly once per request and never
+/// stored.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RevealedCardDetails {
+    /// The card the details belong to.
+    pub card_id: Uuid,
+    /// The full primary account number.
+    pub pan: String,
+    /// The card verification value.
+    pub cvv: String,
+    /// The expiry as stored.
+    pub expiry_date: Option<String>,
+}
+
+/// The PAN in a form that is safe to keep: all digits masked but the last
+/// four. An audit journal must answer WHO saw the details and WHEN, never
+/// become a second place the full number lives.
+pub fn masked_pan(pan: &str) -> String {
+    let digits: String = pan.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() <= 4 {
+        return "*".repeat(digits.len());
+    }
+    let tail = &digits[digits.len() - 4..];
+    format!("{}{tail}", "*".repeat(digits.len() - 4))
+}
+
+/// An actor the journal attributes the reveal to.
+#[derive(Debug, Clone)]
+pub struct RevealActor {
+    /// The authenticated subject.
+    pub subject: String,
+    /// The token kind (`access`, `m2m`, ...).
+    pub subject_type: String,
+}
+
+/// Why a reveal was refused. Every variant fails closed: no partial number.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RevealError {
+    /// The card does not exist in this environment.
+    NotFound,
+    /// The card holds no encrypted details.
+    NotStored,
+    /// No PAN key is configured, or the stored value does not decrypt.
+    Unavailable(String),
+    /// The journal row could not be written.
+    Db(String),
+}
+
+impl std::fmt::Display for RevealError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RevealError::NotFound => write!(f, "card not found"),
+            RevealError::NotStored => {
+                write!(f, "this card has no stored details to reveal")
+            }
+            RevealError::Unavailable(_) => {
+                write!(f, "card details cannot be revealed right now")
+            }
+            RevealError::Db(e) => write!(f, "journal write failed: {e}"),
+        }
+    }
+}
+
+/// Decrypt a card's details and write the journal entry, in ONE transaction.
+///
+/// The caller owns the transaction and has already set the tenant context;
+/// the journal row commits with the read it describes, so a reveal that
+/// succeeded is never missing its record. The journal row carries the
+/// MASKED number only.
+///
+/// # Errors
+/// [`RevealError::NotFound`] when the card is absent from this environment,
+/// [`RevealError::NotStored`] when it holds no encrypted details, and
+/// [`RevealError::Unavailable`] when no PAN key is configured or the stored
+/// value does not decrypt under it.
+pub async fn reveal_card_details(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    card_id: Uuid,
+    actor: &RevealActor,
+    correlation_id: Option<&str>,
+) -> Result<RevealedCardDetails, RevealError> {
+    let row = sqlx::query(
+        r#"SELECT encrypted_pan, encrypted_cvv, expiry_date
+             FROM cards WHERE id = $1 AND env_id = $2"#,
+    )
+    .bind(card_id)
+    .bind(env_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| RevealError::Db(e.to_string()))?
+    .ok_or(RevealError::NotFound)?;
+
+    let encrypted_pan: Option<String> = row.try_get("encrypted_pan").unwrap_or(None);
+    let encrypted_cvv: Option<String> = row.try_get("encrypted_cvv").unwrap_or(None);
+    if encrypted_pan.is_none() && encrypted_cvv.is_none() {
+        return Err(RevealError::NotStored);
+    }
+
+    // The key is read at CALL time, never cached or compiled in: it is the
+    // The lock spans the first-use decision, so a key is created once.
+    take_card_key_lock(conn).await.map_err(RevealError::Db)?;
+    // The key is resolved by reference at the moment of use, from the
+    // deployment's secret, and a missing key is a refusal, not a fallback.
+    let key = card_pan_key().await.map_err(RevealError::Unavailable)?;
+    // A stored value that does not decrypt under the current key is a hard
+    // stop: the tag check means a wrong key or a damaged row never yields a
+    // plausible-looking number.
+    let decrypt = |field: &Option<String>| -> Result<Option<String>, RevealError> {
+        match field {
+            Some(enc) => CardEncryption::decrypt_pan(enc, &key)
+                .map(Some)
+                .map_err(RevealError::Unavailable),
+            None => Ok(None),
+        }
+    };
+    let pan = decrypt(&encrypted_pan)?.ok_or(RevealError::NotStored)?;
+    let cvv = decrypt(&encrypted_cvv)?.unwrap_or_default();
+    let expiry_date: Option<String> = row.try_get("expiry_date").unwrap_or(None);
+
+    // ONE journal row per reveal. It records who asked, which card, and the
+    // masked number: enough to investigate a dispute without the journal
+    // becoming a copy of the card.
+    let journal_id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO audit_journal
+             (id, env_id, action, target_resource_type, target_resource_id,
+              actor_user_id, actor_subject_type, severity, correlation_id, details)
+           VALUES ($1, $2, 'card.details.revealed', 'card', $3, $4, $5, 'notice', $6, $7)"#,
+    )
+    .bind(journal_id)
+    .bind(env_id)
+    .bind(card_id.to_string())
+    .bind(&actor.subject)
+    .bind(&actor.subject_type)
+    .bind(correlation_id)
+    .bind(
+        serde_json::json!({
+            "card_id": card_id,
+            "pan_masked": masked_pan(&pan),
+            "revealed": ["pan", "cvv"],
+        })
+        .to_string(),
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| RevealError::Db(e.to_string()))?;
+
+    Ok(RevealedCardDetails {
+        card_id,
+        pan,
+        cvv,
+        expiry_date,
+    })
+}
+
+// ── Digital twin and standalone digital card (BRD-4) ────────────────────
+
+/// The card's form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CardForm {
+    /// Plastic.
+    Physical,
+    /// A card that exists only in the app.
+    Digital,
+    /// The in-app copy of a physical card; shares that card's number.
+    DigitalTwin,
+}
+
+impl CardForm {
+    /// The stored spelling of the form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CardForm::Physical => "physical",
+            CardForm::Digital => "digital",
+            CardForm::DigitalTwin => "digital_twin",
+        }
+    }
+
+    /// Parse the stored spelling. Anything else is refused, never guessed.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "physical" => Some(CardForm::Physical),
+            "digital" => Some(CardForm::Digital),
+            "digital_twin" => Some(CardForm::DigitalTwin),
+            _ => None,
+        }
+    }
+}
+
+/// Why a digital twin could not be issued.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TwinError {
+    /// The physical card does not exist in this environment.
+    NotFound,
+    /// The card is not a physical card, so there is nothing to twin.
+    NotPhysical,
+    /// The physical card already has a twin.
+    AlreadyHasTwin,
+    /// The physical card holds no encrypted details to copy.
+    NotStored,
+    /// The write failed.
+    Db(String),
+}
+
+impl std::fmt::Display for TwinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TwinError::NotFound => write!(f, "card not found"),
+            TwinError::NotPhysical => write!(f, "only a physical card has a digital twin"),
+            TwinError::AlreadyHasTwin => write!(f, "this card already has a digital twin"),
+            TwinError::NotStored => write!(f, "this card has no stored details"),
+            TwinError::Db(e) => write!(f, "write failed: {e}"),
+        }
+    }
+}
+
+/// Issue the digital twin of a physical card.
+///
+/// The twin is the SAME card seen in the app: it copies the physical card's
+/// encrypted number, expiry and last four digits without decrypting them,
+/// so the number is never in clear on this path. It is born in the physical
+/// card's state. One physical card has one twin; a second request answers
+/// [`TwinError::AlreadyHasTwin`] rather than creating a duplicate.
+///
+/// The caller owns the transaction and has set the tenant context.
+pub async fn issue_digital_twin(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    physical_card_id: Uuid,
+) -> Result<Uuid, TwinError> {
+    let physical = sqlx::query(
+        r#"SELECT cardholder_id, card_product_id, pan_last_digits, expiry_date,
+                  encrypted_pan, encrypted_cvv, key_id, status, form_factor,
+                  twin_of_card_id
+             FROM cards WHERE id = $1 AND env_id = $2"#,
+    )
+    .bind(physical_card_id)
+    .bind(env_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| TwinError::Db(e.to_string()))?
+    .ok_or(TwinError::NotFound)?;
+
+    let form: String = physical.try_get("form_factor").unwrap_or_default();
+    if CardForm::parse(&form) != Some(CardForm::Physical) {
+        return Err(TwinError::NotPhysical);
+    }
+    let has_twin: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM cards WHERE twin_of_card_id = $1 AND env_id = $2 LIMIT 1",
+    )
+    .bind(physical_card_id)
+    .bind(env_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| TwinError::Db(e.to_string()))?;
+    if has_twin.is_some() {
+        return Err(TwinError::AlreadyHasTwin);
+    }
+    let encrypted_pan: Option<String> = physical.try_get("encrypted_pan").unwrap_or(None);
+    if encrypted_pan.is_none() {
+        return Err(TwinError::NotStored);
+    }
+
+    let cardholder_id: Uuid = physical.try_get("cardholder_id").unwrap_or_default();
+    let card_product_id: Option<Uuid> = physical.try_get("card_product_id").unwrap_or(None);
+    let pan_last_digits: Option<String> = physical.try_get("pan_last_digits").unwrap_or(None);
+    let expiry_date: Option<String> = physical.try_get("expiry_date").unwrap_or(None);
+    let encrypted_cvv: Option<String> = physical.try_get("encrypted_cvv").unwrap_or(None);
+    let key_id: Option<String> = physical.try_get("key_id").unwrap_or(None);
+    let status: String = physical
+        .try_get("status")
+        .unwrap_or_else(|_| "inactive".into());
+
+    let twin_id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO cards
+             (env_id, cardholder_id, card_product_id, pan_last_digits, card_type,
+              form_factor, twin_of_card_id, encrypted_pan, encrypted_cvv, key_id,
+              expiry_date, status)
+           VALUES ($1, $2, $3, $4, 'virtual', 'digital_twin', $5, $6, $7, $8, $9, $10)
+           RETURNING id"#,
+    )
+    .bind(env_id)
+    .bind(cardholder_id)
+    .bind(card_product_id)
+    .bind(pan_last_digits.as_deref())
+    .bind(physical_card_id)
+    .bind(encrypted_pan.as_deref())
+    .bind(encrypted_cvv.as_deref())
+    .bind(key_id.as_deref())
+    .bind(expiry_date.as_deref())
+    .bind(&status)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| TwinError::Db(e.to_string()))?;
+
+    Ok(twin_id)
+}
+
+/// Issue a standalone digital card: a card that exists only in the app and
+/// belongs to no physical card.
+///
+/// The caller owns the transaction and has set the tenant context. The PAN
+/// is encrypted with the deployment's key before it is stored; with no key
+/// configured this refuses rather than storing an unprotected number.
+pub async fn issue_standalone_digital(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    cardholder_id: Uuid,
+    card_product_id: Option<Uuid>,
+    pan: &str,
+    expiry_date: Option<&str>,
+) -> Result<Uuid, String> {
+    // The lock spans the first-use decision, so a key is created once.
+    take_card_key_lock(conn).await?;
+    let key = card_pan_key().await?;
+    let encrypted_pan = CardEncryption::encrypt_pan(pan, &key)?;
+    let last4: String = pan
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO cards
+             (env_id, cardholder_id, card_product_id, pan_last_digits, card_type,
+              form_factor, encrypted_pan, expiry_date, status)
+           VALUES ($1, $2, $3, $4, 'virtual', 'digital', $5, $6, 'pending_creation')
+           RETURNING id"#,
+    )
+    .bind(env_id)
+    .bind(cardholder_id)
+    .bind(card_product_id)
+    .bind(last4)
+    .bind(encrypted_pan)
+    .bind(expiry_date)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(id)
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -2053,5 +2512,93 @@ mod tests {
             acquirer_id: "a".into(),
         };
         assert!(call_outseer_risk_analysis(&req).is_err());
+    }
+
+    // ── BRD-4: reveal, twin, digital card ───────────────────────
+
+    #[test]
+    fn masked_pan_keeps_only_the_last_four_digits() {
+        // The journal must never become a second copy of the number.
+        assert_eq!(masked_pan("4111111111111111"), "************1111");
+        assert_eq!(masked_pan("4111 1111 1111 1111"), "************1111");
+        assert_eq!(masked_pan("1234"), "****");
+        assert_eq!(masked_pan(""), "");
+    }
+
+    #[test]
+    fn masked_pan_never_leaks_a_digit_beyond_the_last_four() {
+        let masked = masked_pan("5555444433332222");
+        assert!(!masked.contains('5') && !masked.contains('3'));
+        assert!(masked.ends_with("2222"));
+    }
+
+    #[test]
+    fn card_form_round_trips_and_refuses_unknown_values() {
+        for form in [CardForm::Physical, CardForm::Digital, CardForm::DigitalTwin] {
+            assert_eq!(CardForm::parse(form.as_str()), Some(form));
+        }
+        // Never guess: a value outside the vocabulary is an error, not a
+        // silent default.
+        for bad in ["", "plastic", "Digital", "twin"] {
+            assert_eq!(CardForm::parse(bad), None, "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_twin_ciphertext_decrypts_to_the_physical_cards_number() {
+        // The twin copies the physical card's CIPHERTEXT, so a reveal of
+        // the twin under the same key must yield the physical number.
+        let key = b"twin-test-key-material-0123456789abcdef";
+        let pan = "4111111111111111";
+        let enc = CardEncryption::encrypt_pan(pan, key).unwrap();
+        assert_eq!(
+            CardEncryption::decrypt_pan(&enc, key).unwrap(),
+            pan,
+            "a copied ciphertext is the same number under the same key"
+        );
+        // The same number encrypted twice is stored differently, so two
+        // rows holding one card cannot be correlated by ciphertext.
+        let again = CardEncryption::encrypt_pan(pan, key).unwrap();
+        assert_ne!(enc, again);
+    }
+
+    #[test]
+    fn a_wrong_key_never_yields_a_plausible_number() {
+        let enc =
+            CardEncryption::encrypt_pan("4111111111111111", b"the-real-key-0123456789abcdef!!")
+                .unwrap();
+        // The reveal fails closed on a wrong key: no partial value.
+        assert!(CardEncryption::decrypt_pan(&enc, b"another-key-0123456789abcdefgh").is_err());
+        // A damaged ciphertext is refused for the same reason.
+        let mut damaged = enc.clone();
+        damaged.pop();
+        assert!(CardEncryption::decrypt_pan(&damaged, b"the-real-key-0123456789abcdef!!").is_err());
+    }
+
+    #[test]
+    fn reveal_refusals_are_distinct_and_say_nothing_sensitive() {
+        let not_stored = RevealError::NotStored;
+        let unavailable = RevealError::Unavailable("tag mismatch".into());
+        // The caller-facing text of a refusal must not carry the internal
+        // reason (a key id, a cipher error): that belongs in the log.
+        assert!(!unavailable.to_string().contains("tag"));
+        assert_eq!(
+            not_stored.to_string(),
+            "this card has no stored details to reveal"
+        );
+        assert_ne!(not_stored, RevealError::NotFound);
+    }
+
+    #[test]
+    fn twin_refusals_name_the_reason() {
+        assert_eq!(
+            TwinError::AlreadyHasTwin.to_string(),
+            "this card already has a digital twin"
+        );
+        assert_eq!(
+            TwinError::NotPhysical.to_string(),
+            "only a physical card has a digital twin"
+        );
+        assert_ne!(TwinError::NotPhysical, TwinError::NotFound);
     }
 }

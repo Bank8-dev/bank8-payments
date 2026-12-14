@@ -263,6 +263,14 @@ CREATE TABLE IF NOT EXISTS payments.cards (
     card_product_id UUID,
     pan_last_digits TEXT,
     card_type       TEXT NOT NULL DEFAULT 'virtual',
+    -- The card's FORM. `physical` is plastic; `digital` is a card that exists
+    -- only in the app; `digital_twin` is the in-app copy of a physical card
+    -- and shares that card's number. One physical card has at most one twin
+    -- (the partial unique index below), and a twin is never its own twin.
+    form_factor     TEXT NOT NULL DEFAULT 'digital'
+                    CHECK (form_factor IN ('physical', 'digital', 'digital_twin')),
+    -- Set for a digital twin only: the physical card it is the twin of.
+    twin_of_card_id UUID REFERENCES payments.cards(id),
     encrypted_pan   TEXT,
     encrypted_cvv   TEXT,
     key_id          TEXT,
@@ -280,6 +288,21 @@ CREATE TABLE IF NOT EXISTS payments.cards (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 SELECT payments.enable_rls('payments.cards');
+
+-- A table created before the form factor existed has no such column. On a
+-- greenfield schema the CREATE above already carries it; this covers a
+-- database whose table predates it, so every row keeps a valid value.
+ALTER TABLE payments.cards
+    ADD COLUMN IF NOT EXISTS form_factor TEXT NOT NULL DEFAULT 'digital';
+ALTER TABLE payments.cards
+    ADD COLUMN IF NOT EXISTS twin_of_card_id UUID REFERENCES payments.cards(id);
+
+-- One physical card has at most ONE digital twin. The partial index admits
+-- any number of physical and standalone digital cards, and admits NULL
+-- (a card that is not a twin).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_cards_one_twin
+    ON payments.cards (twin_of_card_id)
+    WHERE twin_of_card_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS payments.card_products (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -248,16 +248,3 @@ impl std::fmt::Debug for PaymentsConfig {
     }
 }
 
-/// The card PAN encryption key, resolved from the platform secret store.
-///
-/// A PAN is never protected with a compiled-in constant: the key must be
-/// supplied by the environment (a `sentin8-secrets://` reference resolved at
-/// boot, or the raw base64 data key in development). `None` means no key is
-/// configured, and the card store then **fails closed** rather than
-/// persisting an unprotected PAN.
-pub fn card_pan_key() -> Option<Vec<u8>> {
-    std::env::var("BANK8_PAYMENTS_CARD_PAN_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())
-        .map(|k| k.into_bytes())
-}
