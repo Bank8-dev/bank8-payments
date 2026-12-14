@@ -355,8 +355,17 @@ flowchart TD
 - The API and the embedded worker share the terminal-state predicate via
   the same guarded-SQL contract (one crate now - the two can't drift).
 - No `unsafe` code.
+- **Every card lifecycle action is recorded, and it names its actor.** A
+  state change writes the audit row AND its outbox event inside the same
+  transaction as the `cards` update, so a crash cannot leave a transition
+  without its history. The audit row carries `actor_user_id` and a detail
+  payload `{from, to, actor}`, and the event (`card:activated`, `frozen`,
+  `unfrozen`, `created`) lets the surfaces that watch a card (notices, the
+  customer app, the operator view) react without polling. A history that
+  says only "when" answers none of the questions a dispute asks.
 - Rejected defaults: shadow-writing ledger balances; per-handler scope
-  checks (step 5 is the only gate); unauthenticated internal endpoints.
+  checks (step 5 is the only gate); unauthenticated internal endpoints;
+  a lifecycle change with no audit row or with an unattributed actor.
 
 ## 9. Testing Strategy
 

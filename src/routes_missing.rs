@@ -70,9 +70,26 @@ pub async fn activate_card(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut *conn, a.env_id()).await;
-    crate::cards::activate_card(&mut *conn, a.env_id(), id)
+    crate::cards::activate_card(&mut *conn, a.env_id(), id, &a.subject())
         .await
         .map_err(map_card_err)?;
+    // The history is not only the audit row: the world that watches the card
+    // (notices, the customer app, the operator view) learns about the change
+    // through the outbox, committed ATOMICALLY with the state change.
+    let _ = event_streaming::emit_event_tx(
+        &mut *conn,
+        a.env_id(),
+        ResourceType::Card,
+        &id.to_string(),
+        "activated",
+        None,
+        Some(serde_json::json!({ "status": "active" })),
+        event_streaming::PublisherIdentity::from_parts(
+            bearer_token_of(&headers),
+            Some(a.subject().to_string()),
+        ),
+    )
+    .await;
     conn.commit().await.map_err(err_db)?;
     Ok(Json(CardLifecycleAck {
         id,
@@ -108,9 +125,23 @@ pub async fn freeze_card(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut *conn, a.env_id()).await;
-    crate::cards::freeze_card(&mut *conn, a.env_id(), id)
+    crate::cards::freeze_card(&mut *conn, a.env_id(), id, &a.subject())
         .await
         .map_err(map_card_err)?;
+    let _ = event_streaming::emit_event_tx(
+        &mut *conn,
+        a.env_id(),
+        ResourceType::Card,
+        &id.to_string(),
+        "frozen",
+        None,
+        Some(serde_json::json!({ "status": "suspended" })),
+        event_streaming::PublisherIdentity::from_parts(
+            bearer_token_of(&headers),
+            Some(a.subject().to_string()),
+        ),
+    )
+    .await;
     conn.commit().await.map_err(err_db)?;
     Ok(Json(CardLifecycleAck {
         id,
@@ -146,9 +177,23 @@ pub async fn unfreeze_card(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut *conn, a.env_id()).await;
-    crate::cards::unfreeze_card(&mut *conn, a.env_id(), id)
+    crate::cards::unfreeze_card(&mut *conn, a.env_id(), id, &a.subject())
         .await
         .map_err(map_card_err)?;
+    let _ = event_streaming::emit_event_tx(
+        &mut *conn,
+        a.env_id(),
+        ResourceType::Card,
+        &id.to_string(),
+        "unfrozen",
+        None,
+        Some(serde_json::json!({ "status": "active" })),
+        event_streaming::PublisherIdentity::from_parts(
+            bearer_token_of(&headers),
+            Some(a.subject().to_string()),
+        ),
+    )
+    .await;
     conn.commit().await.map_err(err_db)?;
     Ok(Json(CardLifecycleAck {
         id,

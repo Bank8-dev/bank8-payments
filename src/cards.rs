@@ -120,11 +120,17 @@ async fn load_card_state(
 /// and records an audit event. Returns `Ok(true)` when the state was
 /// changed, `Ok(false)` when the card was already in the target state
 /// (idempotent no-op).
+///
+/// `actor` is the authenticated subject that asked for the change (the
+/// operator or the customer app). It lands on the audit row, so the card's
+/// history answers WHO froze, unfroze, or activated a card, not just when
+/// (BRD-3: every action is recorded on the card's history).
 pub async fn transition_card_state(
     conn: &mut sqlx::PgConnection,
     env_id: Uuid,
     card_id: Uuid,
     to: CardState,
+    actor: &str,
 ) -> Result<bool, String> {
     let from = load_card_state(conn, card_id).await?;
     if from == to {
@@ -157,11 +163,23 @@ pub async fn transition_card_state(
 
     sqlx::query(
         r#"INSERT INTO audit_events
-               (env_id, action, target_resource_type, target_resource_id, timestamp)
-           VALUES ($1, 'card.state_transition', 'card', $2, now())"#,
+               (env_id, actor_user_id, action, target_resource_type, target_resource_id,
+                correlation_id, timestamp)
+           VALUES ($1, $2, 'card.state_transition', 'card', $3, $4, now())"#,
     )
     .bind(env_id)
+    .bind(actor)
     .bind(card_id.to_string())
+    // The history entry carries the transition itself, so the card's history
+    // reads "suspended -> active by <actor>" without a join.
+    .bind(
+        serde_json::json!({
+            "from": from.as_str(),
+            "to": to.as_str(),
+            "actor": actor,
+        })
+        .to_string(),
+    )
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -329,8 +347,9 @@ pub async fn activate_card(
     conn: &mut sqlx::PgConnection,
     env_id: Uuid,
     card_id: Uuid,
+    actor: &str,
 ) -> Result<(), String> {
-    transition_card_state(conn, env_id, card_id, CardState::Active).await?;
+    transition_card_state(conn, env_id, card_id, CardState::Active, actor).await?;
     Ok(())
 }
 
@@ -339,8 +358,9 @@ pub async fn freeze_card(
     conn: &mut sqlx::PgConnection,
     env_id: Uuid,
     card_id: Uuid,
+    actor: &str,
 ) -> Result<(), String> {
-    transition_card_state(conn, env_id, card_id, CardState::Suspended).await?;
+    transition_card_state(conn, env_id, card_id, CardState::Suspended, actor).await?;
     Ok(())
 }
 
@@ -349,6 +369,7 @@ pub async fn unfreeze_card(
     conn: &mut sqlx::PgConnection,
     env_id: Uuid,
     card_id: Uuid,
+    actor: &str,
 ) -> Result<(), String> {
     let from = load_card_state(conn, card_id).await?;
     if from != CardState::Suspended {
@@ -357,7 +378,7 @@ pub async fn unfreeze_card(
             from.as_str()
         ));
     }
-    transition_card_state(conn, env_id, card_id, CardState::Active).await?;
+    transition_card_state(conn, env_id, card_id, CardState::Active, actor).await?;
     Ok(())
 }
 
