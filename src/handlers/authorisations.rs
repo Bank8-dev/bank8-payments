@@ -1,0 +1,1262 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
+// SPDX-License-Identifier: Apache-2.0
+
+//! The authorization switch's HTTP handlers (DESIGN.md "The authorization
+//! switch"). The path's rules live in `authorisation_switch` as pure
+//! functions; this module is the request path: authenticate, gate, read the
+//! card, ask the peers inside the deadline, then persist the record with
+//! its audit row and its event in one transaction, and answer.
+//!
+//! The split is deliberate: `run` READS and decides and never writes; the
+//! handler WRITES exactly once. No transaction is held open across a
+//! network call, and no outcome can be written twice.
+
+use std::time::Duration;
+
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{
+    auth, bearer_token_of, err_db, event_streaming, set_tenant_context, set_tenant_context_ext,
+    AppState,
+};
+use crate::authorisation_switch::{
+    self as switch, AuthorisationAnswer, AuthorisationRequest, CardFacts, CreditVerdict, Decision,
+    DeclineReason, HoldError,
+};
+
+// ── The path's result ──────────────────────────────────────────────────────
+
+/// What one pass through the switch produced, ready to be written.
+enum Outcome {
+    /// The card is known: the answer becomes an authorization row, with its
+    /// audit row and its event, in one transaction.
+    Recorded {
+        answer: AuthorisationAnswer,
+        card: CardFacts,
+    },
+    /// The card is not known here, or the request is malformed. There is no
+    /// card to hang a row on, so the decline is answered and written to the
+    /// audit trail alone: the count of such asks is still a number.
+    Unrecorded { answer: AuthorisationAnswer },
+}
+
+// ── Peer calls ─────────────────────────────────────────────────────────────
+
+/// Pin the tenant onto an outbound request. A plain workload transport
+/// carries no tenant of its own, and a call without one lands in the system
+/// environment (DESIGN.md "Outbound calls this service makes").
+fn for_tenant(env_id: Uuid) -> sentin8::middleware::TenantMarker {
+    sentin8::middleware::TenantMarker {
+        env_id: Some(env_id.to_string()),
+        application_id: None,
+        hostname: None,
+        service: None,
+    }
+}
+
+/// Ask the credit engine for the decision. The engine decides; the switch
+/// carries the question and the answer.
+async fn ask_decision(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    req: &AuthorisationRequest,
+    budget: Duration,
+) -> Option<Result<Decision, String>> {
+    let body = serde_json::json!({
+        "line_id": req.line_id,
+        "external_ref": req.external_ref,
+        "amount": req.amount,
+        "merchant": req.merchant,
+        "allow_partial": true,
+    });
+    let url = format!(
+        "{}/v1/authorisations",
+        state.config.lending_url.trim_end_matches('/')
+    );
+    let request = http.post(&url).json(&body);
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    match tokio::time::timeout(budget, request.send()).await {
+        Ok(Ok(resp)) => Some(parse_decision(resp).await),
+        Ok(Err(e)) => Some(Err(format!("lending unreachable: {e}"))),
+        Err(_elapsed) => None,
+    }
+}
+
+/// Read the credit engine's answer. A non-success status is a refusal the
+/// engine chose; it is never an approval the switch guesses its way past.
+async fn parse_decision(resp: reqwest::Response) -> Result<Decision, String> {
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("lending refused the request: {status} {text}"));
+    }
+    serde_json::from_str::<Decision>(&text).map_err(|e| format!("lending answer unreadable: {e}"))
+}
+
+/// Ask the ledger for the hold. The hold's idempotency key is
+/// `(account, reason, external_ref)`, so a retry that reaches the ledger
+/// finds the hold already placed rather than stacking a second one.
+async fn ask_hold(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    req: &AuthorisationRequest,
+    amount: Decimal,
+    budget: Duration,
+) -> Option<Result<Result<Uuid, HoldError>, String>> {
+    let url = format!("{}/v1/holds", state.config.ledger_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "account_id": req.account_id,
+        "denomination": req.denomination,
+        "amount": amount,
+        "reason": "card_authorisation",
+        "external_ref": req.external_ref,
+        "expires_at": (chrono::Utc::now() + crate::cards::AUTH_MAX_AGE).to_rfc3339(),
+    });
+    let request = http.post(&url).json(&body);
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    match tokio::time::timeout(budget, request.send()).await {
+        Ok(Ok(resp)) => Some(parse_hold(resp).await),
+        Ok(Err(e)) => Some(Err(format!("ledger unreachable: {e}"))),
+        Err(_elapsed) => None,
+    }
+}
+
+/// Read the ledger's answer. A 422 from the availability check is the
+/// ledger's own insufficient-funds verdict; every other refusal is a hold
+/// that was not placed.
+async fn parse_hold(resp: reqwest::Response) -> Result<Result<Uuid, HoldError>, String> {
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if status == StatusCode::UNPROCESSABLE_ENTITY {
+        let unavailable = text.contains("availability") || text.contains("exceeds");
+        return Ok(Err(if unavailable {
+            HoldError::InsufficientFunds
+        } else {
+            HoldError::Refused(text)
+        }));
+    }
+    if !status.is_success() {
+        return Ok(Err(HoldError::Refused(format!("{status} {text}"))));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("ledger answer unreadable: {e}"))?;
+    match parsed
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        Some(id) => Ok(Ok(id)),
+        None => Ok(Err(HoldError::Refused(
+            "ledger answer carried no hold id".into(),
+        ))),
+    }
+}
+
+// ── Reads ──────────────────────────────────────────────────────────────────
+
+const ANSWER_COLUMNS: &str = "id, external_ref, card_id, outcome, response_code, decline_reason, \
+     amount, approved_amount, denomination, decision_id, certificate_id, hold_id, latency_ms";
+
+fn row_to_answer(r: &sqlx::postgres::PgRow) -> AuthorisationAnswer {
+    AuthorisationAnswer {
+        id: r.get("id"),
+        external_ref: r.get("external_ref"),
+        card_id: r.get("card_id"),
+        outcome: r.get("outcome"),
+        response_code: r.get("response_code"),
+        decline_reason: r.get("decline_reason"),
+        amount: r.get("amount"),
+        approved_amount: r.get("approved_amount"),
+        denomination: r.get("denomination"),
+        decision_id: r.get("decision_id"),
+        certificate_id: r.get("certificate_id"),
+        hold_id: r.get("hold_id"),
+        latency_ms: r.get("latency_ms"),
+    }
+}
+
+/// Read the recorded answer for a reference. The record IS the answer: a
+/// re-sent reference never decides or holds again.
+async fn recorded_answer(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    external_ref: &str,
+) -> Result<Option<AuthorisationAnswer>, (StatusCode, String)> {
+    let row = sqlx::query(&format!(
+        "SELECT {ANSWER_COLUMNS} FROM card_authorisations WHERE env_id = $1 AND external_ref = $2"
+    ))
+    .bind(env_id)
+    .bind(external_ref)
+    .fetch_optional(conn)
+    .await
+    .map_err(err_db)?;
+    Ok(row.as_ref().map(row_to_answer))
+}
+
+/// Read one card and its owner. The cardholders table is holder-scoped by
+/// row security, so the read runs under the caller's full tenant context;
+/// a card the caller may not see reads as absent.
+async fn load_card(
+    conn: &mut sqlx::PgConnection,
+    card_id: Uuid,
+) -> Result<Option<CardFacts>, (StatusCode, String)> {
+    let row = sqlx::query("SELECT id, cardholder_id, status FROM cards WHERE id = $1")
+        .bind(card_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(err_db)?;
+    Ok(row.as_ref().map(|r| CardFacts {
+        card_id: r.get("id"),
+        cardholder_id: r.get("cardholder_id"),
+        status: r.get("status"),
+    }))
+}
+
+// ── The hot path ───────────────────────────────────────────────────────────
+
+/// Run the switch for one request: READ and decide, never write. The rules
+/// are `authorisation_switch`'s; this function supplies the inputs in order
+/// and releases the database before any network call.
+async fn run(
+    state: &AppState,
+    a: &auth::AuthContext,
+    req: &AuthorisationRequest,
+    deadline: &switch::Deadline,
+) -> Result<Outcome, (StatusCode, String)> {
+    let env_id = a.env_id();
+    let latency = || deadline.elapsed().as_millis() as i32;
+    let decline = |reason| switch::local_decline(req, reason, latency());
+
+    // A malformed request never reaches the card.
+    if let Err(reason) = req.validate() {
+        return Ok(Outcome::Unrecorded {
+            answer: decline(reason),
+        });
+    }
+
+    let external_ref = req.external_ref.trim().to_string();
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context_ext(&mut tx, a).await;
+
+    // A repeated reference returns the recorded answer: no second decision,
+    // no second hold.
+    if let Some(recorded) = recorded_answer(&mut tx, env_id, &external_ref).await? {
+        let recorded_card = recorded.card_id;
+        tx.commit().await.map_err(err_db)?;
+        return Ok(Outcome::Recorded {
+            answer: recorded,
+            // The card of a recorded answer is the row's own card; the
+            // handler recognises an already-recorded answer by its id and
+            // writes nothing.
+            card: CardFacts {
+                card_id: recorded_card,
+                cardholder_id: Uuid::nil(),
+                status: String::new(),
+            },
+        });
+    }
+
+    // The card gates first. An unknown card declines before anyone is
+    // asked; there is no card to hang a row on, so it is unrecorded.
+    let card = match load_card(&mut tx, req.card_id).await? {
+        Some(c) => c,
+        None => {
+            tx.commit().await.map_err(err_db)?;
+            return Ok(Outcome::Unrecorded {
+                answer: decline(DeclineReason::UnknownCard),
+            });
+        }
+    };
+    if let Err(reason) = switch::card_gate(&card.status) {
+        tx.commit().await.map_err(err_db)?;
+        return Ok(Outcome::Recorded {
+            answer: decline(reason),
+            card,
+        });
+    }
+    // The transaction is released before the network calls: a connection is
+    // a scarce resource and the calls are bounded by the deadline, not by
+    // the database.
+    tx.commit().await.map_err(err_db)?;
+
+    let Some(http) = state.config.switch_http.clone() else {
+        return Ok(Outcome::Recorded {
+            answer: decline(DeclineReason::DecisionUnavailable),
+            card,
+        });
+    };
+
+    // Ask the credit engine, inside the time that remains.
+    let decision = match deadline.remaining() {
+        Some(budget) => match ask_decision(&http, state, env_id, req, budget).await {
+            Some(Ok(d)) => d,
+            _ => return declined_locally(decline(DeclineReason::DecisionUnavailable), card),
+        },
+        None => return declined_locally(decline(DeclineReason::DecisionUnavailable), card),
+    };
+    let (approved_amount, decision_id, certificate_id) = match switch::interpret_decision(&decision)
+    {
+        CreditVerdict::Approved {
+            amount,
+            ref decision,
+        } => (amount, Some(decision.id), Some(decision.certificate_id)),
+        CreditVerdict::Declined(reason) => {
+            let mut answer = decline(reason);
+            answer.decision_id = Some(decision.id);
+            answer.certificate_id = Some(decision.certificate_id);
+            return Ok(Outcome::Recorded { answer, card });
+        }
+    };
+
+    // No hold, no approval: ask the ledger, inside the time that remains.
+    let hold = match deadline.remaining() {
+        Some(budget) => ask_hold(&http, state, env_id, req, approved_amount, budget).await,
+        None => None,
+    };
+    let hold = match hold {
+        Some(Ok(v)) => Some(v),
+        Some(Err(_)) => Some(Err(HoldError::Unreachable("ledger unreachable".into()))),
+        None => None,
+    };
+    let hold_id = match switch::confirm_hold(hold, deadline) {
+        Ok(id) => id,
+        Err(reason) => {
+            let mut answer = decline(reason);
+            answer.decision_id = Some(decision.id);
+            answer.certificate_id = Some(decision.certificate_id);
+            return Ok(Outcome::Recorded { answer, card });
+        }
+    };
+
+    // The answer is assembled only now that the hold is confirmed.
+    Ok(Outcome::Recorded {
+        answer: AuthorisationAnswer {
+            // The nil placeholder: this approval has no row until `record`
+            // writes it, which is the only moment it becomes an approval
+            // anyone can see.
+            id: Uuid::nil(),
+            external_ref,
+            card_id: req.card_id,
+            outcome: "approved".into(),
+            response_code: switch::response_code::APPROVED.into(),
+            decline_reason: None,
+            amount: req.amount,
+            approved_amount,
+            denomination: req.denomination.clone(),
+            decision_id,
+            certificate_id,
+            hold_id: Some(hold_id),
+            latency_ms: latency(),
+        },
+        card,
+    })
+}
+
+fn declined_locally(
+    answer: AuthorisationAnswer,
+    card: CardFacts,
+) -> Result<Outcome, (StatusCode, String)> {
+    Ok(Outcome::Recorded { answer, card })
+}
+
+// ── Writes ─────────────────────────────────────────────────────────────────
+
+/// The audit row for one authorization. Written for every answer, recorded
+/// or not, so the count of asks is complete.
+#[allow(clippy::too_many_arguments)]
+async fn audit_row(
+    tx: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    actor: &str,
+    subject_id: Option<Uuid>,
+    req: &AuthorisationRequest,
+    answer: &AuthorisationAnswer,
+) -> Result<(), (StatusCode, String)> {
+    sqlx::query(
+        r#"INSERT INTO audit_events
+             (env_id, actor_user_id, action, target_resource_type, target_resource_id,
+              correlation_id, timestamp)
+           VALUES ($1, $2, 'card.authorisation', 'card_authorisation', $3, $4, now())"#,
+    )
+    .bind(env_id)
+    .bind(actor)
+    .bind(
+        subject_id
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| req.external_ref.trim().to_string()),
+    )
+    .bind(
+        serde_json::json!({
+            "external_ref": req.external_ref.trim(),
+            "card_id": req.card_id,
+            "outcome": answer.outcome,
+            "response_code": answer.response_code,
+            "decline_reason": answer.decline_reason,
+            "amount": req.amount.to_string(),
+            "approved_amount": answer.approved_amount.to_string(),
+            "decision_id": answer.decision_id,
+            "certificate_id": answer.certificate_id,
+            "hold_id": answer.hold_id,
+        })
+        .to_string(),
+    )
+    .execute(tx)
+    .await
+    .map_err(err_db)?;
+    Ok(())
+}
+
+/// Record a known card's authorization: one row, its audit row and its
+/// event, in the caller's transaction. Returns the answer as recorded.
+#[allow(clippy::too_many_arguments)]
+async fn record(
+    tx: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    actor: &str,
+    publisher: event_streaming::PublisherIdentity,
+    req: &AuthorisationRequest,
+    card: &CardFacts,
+    answer: &AuthorisationAnswer,
+) -> Result<AuthorisationAnswer, (StatusCode, String)> {
+    let row = sqlx::query(&format!(
+        r#"INSERT INTO card_authorisations
+             (env_id, external_ref, card_id, cardholder_id, line_id, outcome, response_code,
+              decline_reason, amount, approved_amount, denomination, merchant,
+              decision_id, certificate_id, hold_id, latency_ms, account_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+           RETURNING {ANSWER_COLUMNS}"#
+    ))
+    .bind(env_id)
+    .bind(req.external_ref.trim())
+    .bind(req.card_id)
+    .bind(card.cardholder_id)
+    .bind(req.line_id)
+    .bind(&answer.outcome)
+    .bind(&answer.response_code)
+    .bind(answer.decline_reason.as_deref())
+    .bind(req.amount)
+    .bind(answer.approved_amount)
+    .bind(&req.denomination)
+    .bind(req.merchant.as_deref())
+    .bind(answer.decision_id)
+    .bind(answer.certificate_id)
+    .bind(answer.hold_id)
+    .bind(answer.latency_ms)
+    // The funding account, so a capture on a later request can re-place the
+    // hold without the original authorization request.
+    .bind(req.account_id)
+    .fetch_one(&mut *tx)
+    .await;
+
+    let row = match row {
+        Ok(r) => r,
+        // Two asks for one reference at once: the unique key admits one
+        // row, and the loser answers with the winner's record.
+        Err(e) if is_unique_violation(&e) => {
+            return match recorded_answer(tx, env_id, req.external_ref.trim()).await? {
+                Some(winner) => Ok(winner),
+                None => Err((
+                    StatusCode::CONFLICT,
+                    "the reference is being answered".into(),
+                )),
+            }
+        }
+        Err(e) => return Err(err_db(e)),
+    };
+    let recorded = row_to_answer(&row);
+
+    audit_row(tx, env_id, actor, Some(recorded.id), req, &recorded).await?;
+
+    event_streaming::emit_event_tx(
+        &mut *tx,
+        env_id,
+        event_streaming::ResourceType::CardAuthorisation,
+        &recorded.id.to_string(),
+        if recorded.outcome == "approved" {
+            "approved"
+        } else {
+            "declined"
+        },
+        None,
+        Some(serde_json::to_value(&recorded).unwrap_or(serde_json::Value::Null)),
+        publisher,
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("event insert failed: {e}"),
+        )
+    })?;
+
+    // An approval consumed one transaction counter on the card.
+    if recorded.outcome == "approved" {
+        sqlx::query(
+            "UPDATE cards SET atc_counter = atc_counter + 1, updated_at = now() WHERE id = $1",
+        )
+        .bind(req.card_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(err_db)?;
+    }
+    Ok(recorded)
+}
+
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(ref db) if db.is_unique_violation())
+}
+
+// ── Handlers ──────────────────────────────────────────────────────────────
+
+/// `POST /v1/authorisations` - the hot path. A network asks; the switch
+/// answers: approved with its hold, or declined with its reason.
+#[utoipa::path(
+    post,
+    path = "/v1/authorisations",
+    request_body = AuthorisationRequest,
+    responses(
+        (status = 200, description = "The answer", body = AuthorisationAnswer),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing bank8:payments:authorisations:write"),
+    ),
+    security(("bank8:payments:authorisations:write" = [])),
+    tag = "authorisations",
+)]
+pub async fn authorise(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AuthorisationRequest>,
+) -> Result<Json<AuthorisationAnswer>, (StatusCode, String)> {
+    let deadline = switch::Deadline::start(switch::AUTH_DEADLINE);
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:authorisations:write"),
+    )
+    .await?;
+
+    let outcome = run(&state, &a, &req, &deadline).await?;
+
+    // Write once, after the network calls: the record, its audit row and
+    // its event on one transaction.
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context_ext(&mut tx, &a).await;
+    let answer = match outcome {
+        // A repeated reference: the answer is the record itself.
+        Outcome::Recorded { answer, card: _ } if is_recorded(&answer) => answer,
+        Outcome::Recorded { answer, card } => {
+            let publisher = event_streaming::PublisherIdentity::from_parts(
+                bearer_token_of(&headers),
+                Some(a.subject().to_string()),
+            );
+            record(
+                &mut tx,
+                a.env_id(),
+                &a.subject(),
+                publisher,
+                &req,
+                &card,
+                &answer,
+            )
+            .await?
+        }
+        Outcome::Unrecorded { answer } => {
+            audit_row(&mut tx, a.env_id(), &a.subject(), None, &req, &answer).await?;
+            answer
+        }
+    };
+    tx.commit().await.map_err(err_db)?;
+    Ok(Json(answer))
+}
+
+/// Whether an answer is a record read during `run` (a repeated reference)
+/// rather than one produced on this pass. A produced answer carries the nil
+/// placeholder id the record replaces; a read one carries its row's id.
+fn is_recorded(answer: &AuthorisationAnswer) -> bool {
+    !answer.id.is_nil()
+}
+
+/// `GET /v1/authorisations/{ref}` - the recorded answer for a network
+/// reference, for a network that asks again or an operator resolving a
+/// dispute.
+#[utoipa::path(
+    get,
+    path = "/v1/authorisations/{ref}",
+    params(("ref" = String, Path, description = "The network reference")),
+    responses(
+        (status = 200, description = "The recorded answer", body = AuthorisationAnswer),
+        (status = 404, description = "No authorization carries this reference"),
+    ),
+    security(("bank8:payments:authorisations:read" = [])),
+    tag = "authorisations",
+)]
+pub async fn get_authorisation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(reference): Path<String>,
+) -> Result<Json<AuthorisationAnswer>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:authorisations:read"),
+    )
+    .await?;
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context_ext(&mut tx, &a).await;
+    let answer = recorded_answer(&mut tx, a.env_id(), reference.trim())
+        .await?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "no authorization carries this reference".into(),
+        ))?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(Json(answer))
+}
+
+/// `GET /v1/cards/{id}/authorisations` - one card's authorizations, newest
+/// first: the history a card's detail page and a dispute read.
+#[utoipa::path(
+    get,
+    path = "/v1/cards/{id}/authorisations",
+    params(("id" = Uuid, Path, description = "Card id")),
+    responses(
+        (status = 200, description = "The card's authorizations", body = [AuthorisationAnswer]),
+        (status = 403, description = "Missing bank8:payments:authorisations:read"),
+    ),
+    security(("bank8:payments:authorisations:read" = [])),
+    tag = "authorisations",
+)]
+pub async fn list_card_authorisations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<AuthorisationAnswer>>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:authorisations:read"),
+    )
+    .await?;
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context_ext(&mut tx, &a).await;
+    let rows = sqlx::query(&format!(
+        "SELECT {ANSWER_COLUMNS} FROM card_authorisations WHERE env_id = $1 AND card_id = $2 \
+         ORDER BY created_at DESC LIMIT 200"
+    ))
+    .bind(a.env_id())
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(Json(rows.iter().map(row_to_answer).collect()))
+}
+
+// ── Capture and presentment ────────────────────────────────────────────────
+
+/// One presentment as the acquirer sends it.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct CaptureRequest {
+    /// The acquirer's reference for this presentment. The idempotency key:
+    /// a re-send returns the recorded capture.
+    pub capture_ref: String,
+    /// The amount that actually settled, which must sit inside the approval.
+    pub settled_amount: Decimal,
+}
+
+/// The answer to a presentment. `refusal` is set when the presentment was
+/// not accepted, and says why; the hold is untouched in every such case.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CaptureAnswer {
+    /// The authorization record's id, when one was found.
+    pub id: Option<Uuid>,
+    /// The network reference of the authorization.
+    pub external_ref: String,
+    /// The record's capture state after this request.
+    pub capture_state: String,
+    /// The settled amount, set only once the capture settled.
+    pub settled_amount: Option<Decimal>,
+    /// The ledger hold that reserves the settled amount once captured.
+    pub hold_id: Option<Uuid>,
+    pub refusal: Option<String>,
+}
+
+impl CaptureAnswer {
+    fn state(id: Option<Uuid>, external_ref: &str, state: &str) -> Self {
+        Self {
+            id,
+            external_ref: external_ref.to_string(),
+            capture_state: state.to_string(),
+            settled_amount: None,
+            hold_id: None,
+            refusal: None,
+        }
+    }
+
+    fn refused(mut self, reason: &str) -> Self {
+        self.refusal = Some(reason.to_string());
+        self
+    }
+}
+
+/// What the capture path needs from an approved authorization, all of it
+/// from the record itself: a later request no longer has the original
+/// authorization request at hand.
+struct Capturable {
+    id: Uuid,
+    approved_amount: Decimal,
+    hold_id: Uuid,
+    account_id: Uuid,
+    denomination: String,
+    capture_state: switch::CaptureState,
+}
+
+fn capture_state_from(s: &str) -> switch::CaptureState {
+    match s {
+        "releasing" => switch::CaptureState::Releasing,
+        "captured" => switch::CaptureState::Captured,
+        "expired" => switch::CaptureState::Expired,
+        _ => switch::CaptureState::AwaitingPresentment,
+    }
+}
+
+async fn load_capturable(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    external_ref: &str,
+) -> Result<Option<Capturable>, (StatusCode, String)> {
+    let row = sqlx::query(
+        "SELECT id, approved_amount, hold_id, account_id, denomination, capture_state \
+         FROM card_authorisations WHERE env_id = $1 AND external_ref = $2",
+    )
+    .bind(env_id)
+    .bind(external_ref)
+    .fetch_optional(conn)
+    .await
+    .map_err(err_db)?;
+    Ok(row.as_ref().map(|r| Capturable {
+        id: r.get("id"),
+        approved_amount: r.get("approved_amount"),
+        hold_id: r.get::<Option<Uuid>, _>("hold_id").unwrap_or_default(),
+        account_id: r.get("account_id"),
+        denomination: r.get("denomination"),
+        capture_state: capture_state_from(r.get("capture_state")),
+    }))
+}
+
+/// Read the capture recorded for a capture reference. The record is the
+/// answer: a re-sent capture never releases or holds again.
+async fn recorded_capture(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    capture_ref: &str,
+) -> Result<Option<CaptureAnswer>, (StatusCode, String)> {
+    let row = sqlx::query(
+        "SELECT id, external_ref, capture_state, captured_amount, hold_id \
+         FROM card_authorisations WHERE env_id = $1 AND capture_ref = $2",
+    )
+    .bind(env_id)
+    .bind(capture_ref)
+    .fetch_optional(conn)
+    .await
+    .map_err(err_db)?;
+    Ok(row.as_ref().map(|r| CaptureAnswer {
+        id: Some(r.get("id")),
+        external_ref: r.get("external_ref"),
+        capture_state: r.get("capture_state"),
+        settled_amount: Some(r.get::<Decimal, _>("captured_amount")),
+        hold_id: r.get("hold_id"),
+        refusal: None,
+    }))
+}
+
+/// Ask the ledger to release a hold. A 409 is the retry case - the hold was
+/// released on a pass that ended before the record moved on - so it counts
+/// as released, not as a failure.
+async fn release_hold(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    hold_id: Uuid,
+) -> Result<(), HoldError> {
+    let url = format!(
+        "{}/v1/holds/{}",
+        state.config.ledger_url.trim_end_matches('/'),
+        hold_id
+    );
+    let request = http
+        .delete(&url)
+        .json(&serde_json::json!({ "release_reason": "card_capture" }));
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| HoldError::Unreachable(e.to_string()))?;
+    match resp.status() {
+        s if s.is_success() || s == StatusCode::CONFLICT => Ok(()),
+        s => Err(HoldError::Refused(format!(
+            "ledger refused the release: {s}"
+        ))),
+    }
+}
+
+/// Ask the ledger for the capture hold, idempotent on
+/// `(account, card_capture, capture_ref)`.
+async fn place_capture_hold(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    capturable: &Capturable,
+    capture_ref: &str,
+    amount: Decimal,
+) -> Result<Result<Uuid, HoldError>, HoldError> {
+    let url = format!("{}/v1/holds", state.config.ledger_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "account_id": capturable.account_id,
+        "denomination": capturable.denomination,
+        "amount": amount,
+        "reason": "card_capture",
+        "external_ref": capture_ref,
+    });
+    let request = http.post(&url).json(&body);
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| HoldError::Unreachable(e.to_string()))?;
+    parse_hold(resp).await.map_err(HoldError::Unreachable)
+}
+
+/// `POST /v1/authorisations/{ref}/capture` - presentment: settle an
+/// approved authorization at its settled amount.
+///
+/// The record's capture state makes the two ledger calls safe to retry: the
+/// row moves to `releasing` before the authorization hold is released and
+/// to `captured` only after the capture hold is confirmed, so a capture
+/// retried after a crash converges on `captured` instead of releasing or
+/// holding twice.
+#[utoipa::path(
+    post,
+    path = "/v1/authorisations/{ref}/capture",
+    params(("ref" = String, Path, description = "The network reference of the authorization")),
+    request_body = CaptureRequest,
+    responses(
+        (status = 200, description = "The capture", body = CaptureAnswer),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing bank8:payments:authorisations:write"),
+        (status = 404, description = "No authorization carries this reference"),
+    ),
+    security(("bank8:payments:authorisations:write" = [])),
+    tag = "authorisations",
+)]
+pub async fn capture(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(reference): Path<String>,
+    Json(req): Json<CaptureRequest>,
+) -> Result<Json<CaptureAnswer>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:authorisations:write"),
+    )
+    .await?;
+    let env_id = a.env_id();
+    let capture_ref = req.capture_ref.trim().to_string();
+    let reference = reference.trim().to_string();
+
+    // A blank capture reference is no reference: it cannot be made
+    // idempotent, so it is refused before anything is read.
+    if capture_ref.is_empty() {
+        return Ok(Json(
+            CaptureAnswer::state(
+                None,
+                &reference,
+                switch::CaptureState::AwaitingPresentment.as_str(),
+            )
+            .refused("blank_capture_ref"),
+        ));
+    }
+
+    // Read, then release the database: no transaction is held across the
+    // ledger calls.
+    let read = {
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context_ext(&mut tx, &a).await;
+        // A repeated capture reference returns the recorded capture.
+        let recorded = recorded_capture(&mut tx, env_id, &capture_ref).await?;
+        // Nothing is loaded when the capture is already recorded: the
+        // recorded answer is the whole reply.
+        let loaded = if recorded.is_some() {
+            None
+        } else {
+            load_capturable(&mut tx, env_id, &reference).await?
+        };
+        tx.commit().await.map_err(err_db)?;
+        (recorded, loaded)
+    };
+    // Rule 2: the recorded capture is the answer to a repeated reference.
+    if let Some(recorded) = read.0 {
+        return Ok(Json(recorded));
+    }
+    let Some(capturable) = read.1 else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "no authorization carries this reference".into(),
+        ));
+    };
+
+    // Rules 1 and 3: the settled amount must sit inside the approval, and
+    // only an authorization awaiting its presentment may be captured. A
+    // refusal never changes the hold.
+    let plan = match switch::plan_capture(
+        capturable.approved_amount,
+        req.settled_amount,
+        capturable.capture_state,
+    ) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            let answer = CaptureAnswer::state(
+                Some(capturable.id),
+                &reference,
+                capturable.capture_state.as_str(),
+            );
+            return Ok(Json(answer.refused(&capture_refusal(&reason))));
+        }
+    };
+
+    // Step 1: claim the capture on the record. The guard is the state, so
+    // two presentments cannot both claim it.
+    let claimed = {
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context_ext(&mut tx, &a).await;
+        let claimed = sqlx::query(
+            r#"UPDATE card_authorisations
+                  SET capture_ref = $3, captured_amount = $4, captured_at = now(),
+                      capture_state = 'releasing', updated_at = now()
+                WHERE id = $1 AND env_id = $2 AND capture_state = 'awaiting_presentment'
+                RETURNING id"#,
+        )
+        .bind(capturable.id)
+        .bind(env_id)
+        .bind(&capture_ref)
+        .bind(req.settled_amount)
+        .fetch_optional(&mut *tx)
+        .await;
+        let claimed = match claimed {
+            Ok(c) => c,
+            // The capture reference belongs to another capture: answer
+            // with that one.
+            Err(e) if is_unique_violation(&e) => {
+                let recorded = recorded_capture(&mut tx, env_id, &capture_ref).await?;
+                tx.commit().await.map_err(err_db)?;
+                return match recorded {
+                    Some(recorded) => Ok(Json(recorded)),
+                    None => Err((
+                        StatusCode::CONFLICT,
+                        "the capture reference is in use".into(),
+                    )),
+                };
+            }
+            Err(e) => return Err(err_db(e)),
+        };
+        tx.commit().await.map_err(err_db)?;
+        claimed
+    };
+    if claimed.is_none() {
+        // Another presentment claimed it between the read and the claim.
+        return Ok(Json(
+            CaptureAnswer::state(
+                Some(capturable.id),
+                &reference,
+                capturable.capture_state.as_str(),
+            )
+            .refused("already_claimed"),
+        ));
+    }
+
+    let Some(http) = state.config.switch_http.clone() else {
+        // The claim stands (the state is `releasing`); a retried capture
+        // with a live transport converges from there.
+        return Ok(Json(
+            CaptureAnswer::state(
+                Some(capturable.id),
+                &reference,
+                switch::CaptureState::Releasing.as_str(),
+            )
+            .refused("ledger_unavailable"),
+        ));
+    };
+
+    // Step 2: settle the reservation, by the plan. `KeepHold` releases
+    // nothing; `ReleaseAndRehold` releases the authorization hold and
+    // places the capture hold, each idempotent on its own key.
+    let hold = match plan {
+        switch::CapturePlan::KeepHold => Ok(capturable.hold_id),
+        switch::CapturePlan::ReleaseAndRehold { .. } => {
+            async {
+                release_hold(&http, &state, env_id, capturable.hold_id).await?;
+                place_capture_hold(
+                    &http,
+                    &state,
+                    env_id,
+                    &capturable,
+                    &capture_ref,
+                    req.settled_amount,
+                )
+                .await?
+            }
+            .await
+        }
+    };
+
+    // Step 3: record the settled reservation, guarded on `releasing`. A
+    // failure leaves the row in `releasing`, which a retry converges from.
+    let settled = match hold {
+        Ok(hold_id) => hold_id,
+        Err(reason) => {
+            // The reservation could not be settled. The row stays in
+            // `releasing`, and the reason is the ledger's own.
+            return Ok(Json(
+                CaptureAnswer::state(
+                    Some(capturable.id),
+                    &reference,
+                    switch::CaptureState::Releasing.as_str(),
+                )
+                .refused(&format!("hold_not_settled: {reason:?}")),
+            ));
+        }
+    };
+    {
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context_ext(&mut tx, &a).await;
+        sqlx::query(
+            r#"UPDATE card_authorisations
+                  SET capture_state = 'captured', hold_id = $3, hold_released_at = now(),
+                      updated_at = now()
+                WHERE id = $1 AND env_id = $2 AND capture_state = 'releasing'"#,
+        )
+        .bind(capturable.id)
+        .bind(env_id)
+        .bind(settled)
+        .execute(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        tx.commit().await.map_err(err_db)?;
+    }
+
+    Ok(Json(CaptureAnswer {
+        id: Some(capturable.id),
+        external_ref: reference,
+        capture_state: switch::CaptureState::Captured.as_str().to_string(),
+        settled_amount: Some(req.settled_amount),
+        hold_id: Some(settled),
+        refusal: None,
+    }))
+}
+
+/// The refusal reason for a refused presentment, in the record's words.
+fn capture_refusal(reason: &switch::CaptureRefusal) -> String {
+    match reason {
+        switch::CaptureRefusal::AmountOutsideApproval => "amount_outside_approval".to_string(),
+        switch::CaptureRefusal::NotAwaitingPresentment(state) => {
+            format!("not_awaiting_presentment:{}", state.as_str())
+        }
+        switch::CaptureRefusal::UnknownAuthorization => "unknown_authorization".to_string(),
+    }
+}
+
+// ── Expiry: the presentment window ─────────────────────────────────────────
+
+/// The result of one expiry sweep.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ExpirySweepResult {
+    /// Authorizations examined by the sweep.
+    pub examined: u64,
+    /// Authorizations whose hold was released because no presentment
+    /// arrived in time.
+    pub expired: u64,
+    /// Authorizations past the window whose hold could not be released;
+    /// they stay as they are and the next sweep tries again.
+    pub failed: u64,
+}
+
+/// Release the holds of approved authorizations whose presentment never
+/// arrived (DESIGN.md rule 5 of capture).
+///
+/// An approved authorization with no capture older than the presentment
+/// window stops consuming the limit: its hold is released and it becomes
+/// `expired`. The record moves to `releasing` before the ledger is asked,
+/// so a sweep that ends between the two converges on the next pass instead
+/// of releasing a hold against a record that still claims it.
+async fn expire_unpresented(
+    state: &AppState,
+    env_id: Uuid,
+) -> Result<ExpirySweepResult, (StatusCode, String)> {
+    let window = chrono::Utc::now() - switch::PRESENTMENT_WINDOW;
+    let due = {
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context(&mut tx, env_id).await;
+        let due = sqlx::query(
+            r#"UPDATE card_authorisations
+                  SET capture_state = 'releasing', updated_at = now()
+                WHERE env_id = $1
+                  AND capture_state = 'awaiting_presentment'
+                  AND outcome = 'approved'
+                  AND created_at < $2
+                RETURNING id, hold_id, account_id, approved_amount, denomination"#,
+        )
+        .bind(env_id)
+        .bind(window)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        tx.commit().await.map_err(err_db)?;
+        due
+    };
+
+    let mut result = ExpirySweepResult {
+        examined: due.len() as u64,
+        expired: 0,
+        failed: 0,
+    };
+    let Some(http) = state.config.switch_http.clone() else {
+        // No transport: every due authorization is left in `releasing`, and
+        // the sweep reports them as not released rather than pretending.
+        result.failed = result.examined;
+        return Ok(result);
+    };
+
+    for row in &due {
+        let hold_id: Option<Uuid> = row.get("hold_id");
+        let released = match hold_id {
+            Some(hold_id) => release_hold(&http, state, env_id, hold_id).await.is_ok(),
+            // No hold to release: the reservation is already gone.
+            None => true,
+        };
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context(&mut tx, env_id).await;
+        if released {
+            sqlx::query(
+                r#"UPDATE card_authorisations
+                      SET capture_state = 'expired', hold_released_at = now(), updated_at = now()
+                    WHERE id = $1 AND env_id = $2 AND capture_state = 'releasing'"#,
+            )
+            .bind(row.get::<Uuid, _>("id"))
+            .bind(env_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err_db)?;
+            tx.commit().await.map_err(err_db)?;
+            result.expired += 1;
+        } else {
+            // Put it back so the next sweep finds it again; the hold is
+            // still live and still consuming the limit.
+            sqlx::query(
+                r#"UPDATE card_authorisations
+                      SET capture_state = 'awaiting_presentment', updated_at = now()
+                    WHERE id = $1 AND env_id = $2 AND capture_state = 'releasing'"#,
+            )
+            .bind(row.get::<Uuid, _>("id"))
+            .bind(env_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err_db)?;
+            tx.commit().await.map_err(err_db)?;
+            result.failed += 1;
+        }
+    }
+    Ok(result)
+}
+
+/// The schedule types this service's own sweeps answer. The platform's
+/// Cron names the sweep it is firing in `schedule_type`.
+const SWEEP_AUTHORISATION_EXPIRY: &str = "authorisation_expiry_check";
+
+/// `POST /v1/internal/schedules/run` - the platform Cron's proxy-back fire.
+///
+/// Cron posts `{schedule_type, env_id, ...}` here (DESIGN.md "Schedules and
+/// the maintenance sweep"). The service dispatches on `schedule_type` to
+/// its own sweeps; a type it does not know is refused, never run as
+/// another.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ScheduleRunRequest {
+    #[serde(default)]
+    pub schedule_type: Option<String>,
+    /// The environment to sweep. Omitted means the caller's own.
+    #[serde(default)]
+    pub env_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ScheduleRunReply {
+    pub schedule_type: String,
+    pub result: serde_json::Value,
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/internal/schedules/run",
+    request_body = ScheduleRunRequest,
+    responses(
+        (status = 200, description = "The sweep's result", body = ScheduleRunReply),
+        (status = 400, description = "The schedule type is not one this service runs"),
+        (status = 401, description = "Not authenticated"),
+    ),
+    security(),
+    tag = "payments-internal",
+)]
+pub async fn internal_schedule_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ScheduleRunRequest>,
+) -> Result<Json<ScheduleRunReply>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:instructions:write"),
+    )
+    .await?;
+    let env_id = req.env_id.unwrap_or_else(|| a.env_id());
+
+    let schedule_type = req.schedule_type.as_deref().unwrap_or_default();
+    let result = match schedule_type {
+        SWEEP_AUTHORISATION_EXPIRY => {
+            serde_json::to_value(expire_unpresented(&state, env_id).await?)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        }
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("no sweep answers the schedule type '{other}'"),
+            ))
+        }
+    };
+    Ok(Json(ScheduleRunReply {
+        schedule_type: schedule_type.to_string(),
+        result,
+    }))
+}

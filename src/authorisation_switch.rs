@@ -1,0 +1,729 @@
+// SPDX-FileCopyrightText: Copyright Logically Magic Inc. <hello@logicallymagic.com>
+// SPDX-FileCopyrightText: Copyright Hamid Jahanzad <Hamid@Jahanzad.com>
+// SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
+// SPDX-License-Identifier: Apache-2.0
+
+//! The authorization switch - the component that joins a card transaction
+//! to the credit decision and the reservation (DESIGN.md "The authorization
+//! switch").
+//!
+//! The switch is the inbound endpoint a network or an acquirer calls, and
+//! it is the only place three services meet on the hot path: the card's own
+//! state gates first, the credit decision is Bank8:Lending's, and the
+//! reservation is a Bank8:Ledger hold. The switch itself decides nothing and
+//! moves no money.
+//!
+//! The path's RULES are pure functions in this module, so every rule is a
+//! test with no network behind it (DESIGN.md §9): the card-state gate, the
+//! deadline arithmetic, and the assembly of the answer from what the peers
+//! said. The live path in `handlers.rs` supplies the inputs.
+
+use std::time::Duration;
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+// ── Response codes ─────────────────────────────────────────────────────────
+
+/// The authorization path's deadline: the whole path, card read to answer.
+/// A network waits this long and no longer; an answer that arrives after it
+/// is a decline even if it would have been an approval.
+pub const AUTH_DEADLINE: Duration = Duration::from_millis(800);
+
+/// The maximum fraction of the deadline a single downstream call may
+/// consume when it is the LAST call on the path: the answer must still be
+/// assembled and persisted inside the budget.
+const ANSWER_RESERVE: Duration = Duration::from_millis(150);
+
+/// ISO 8583 response codes the switch answers with (the published code set,
+/// the same vocabulary `cards::get_decline_recommendation` uses).
+pub mod response_code {
+    /// Approved.
+    pub const APPROVED: &str = "00";
+    /// Do not honor - the credit engine declined for its own reason.
+    pub const DO_NOT_HONOR: &str = "05";
+    /// Invalid transaction - the request itself is malformed.
+    pub const INVALID_TRANSACTION: &str = "12";
+    /// Insufficient funds - the available limit does not cover the amount.
+    pub const INSUFFICIENT_FUNDS: &str = "51";
+    /// Restricted card - frozen, locked out, or otherwise not usable.
+    pub const RESTRICTED_CARD: &str = "62";
+    /// Issuer or switch inoperative - a decision that did not arrive in time,
+    /// or an unavailable dependency. The network may retry later.
+    pub const ISSUER_INOPERATIVE: &str = "91";
+    /// System malfunction - the switch could not complete the record.
+    pub const SYSTEM_MALFUNCTION: &str = "96";
+}
+
+/// Why the switch declined. The vocabulary is the record's own, written
+/// beside the response code so a customer notice can be plain words and a
+/// dispute can read the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclineReason {
+    /// The card is frozen (suspended) - the holder or the operator froze it.
+    FrozenCard,
+    /// The card is not in a state that may authorise (inactive, disabled,
+    /// retired, not yet created).
+    CardNotActive,
+    /// The card, or the line it would spend against, does not exist here.
+    UnknownCard,
+    /// No credit line is configured for this card, so there is nothing to
+    /// decide against.
+    NoCreditLine,
+    /// The credit engine declined on the collateral-driven limit.
+    InsufficientFunds,
+    /// The credit engine declined for a reason of its own (a frozen line, a
+    /// band restriction, a policy the product enforces).
+    DeclinedByCreditEngine,
+    /// The credit engine did not answer in time. An approval that arrives
+    /// late is still a decline.
+    DecisionUnavailable,
+    /// The credit engine approved, but the ledger refused or could not
+    /// confirm the hold. No hold, no approval.
+    HoldNotPlaced,
+    /// The request is malformed: a non-positive amount or a blank reference.
+    InvalidRequest,
+}
+
+impl DeclineReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FrozenCard => "frozen_card",
+            Self::CardNotActive => "card_not_active",
+            Self::UnknownCard => "unknown_card",
+            Self::NoCreditLine => "no_credit_line",
+            Self::InsufficientFunds => "insufficient_funds",
+            Self::DeclinedByCreditEngine => "declined_by_credit_engine",
+            Self::DecisionUnavailable => "decision_unavailable",
+            Self::HoldNotPlaced => "hold_not_placed",
+            Self::InvalidRequest => "invalid_request",
+        }
+    }
+
+    /// The response code the network receives for this reason.
+    pub fn response_code(&self) -> &'static str {
+        match self {
+            Self::FrozenCard => response_code::RESTRICTED_CARD,
+            Self::CardNotActive => response_code::RESTRICTED_CARD,
+            Self::UnknownCard => response_code::INVALID_TRANSACTION,
+            Self::NoCreditLine => response_code::INVALID_TRANSACTION,
+            Self::InsufficientFunds => response_code::INSUFFICIENT_FUNDS,
+            Self::DeclinedByCreditEngine => response_code::DO_NOT_HONOR,
+            Self::DecisionUnavailable => response_code::ISSUER_INOPERATIVE,
+            Self::HoldNotPlaced => response_code::ISSUER_INOPERATIVE,
+            Self::InvalidRequest => response_code::INVALID_TRANSACTION,
+        }
+    }
+}
+
+// ── The deadline ────────────────────────────────────────────────────────────
+
+/// One deadline shared by the whole authorization path. Each downstream call
+/// receives only the time that remains, so a slow first call cannot leave
+/// the second unbounded (DESIGN.md rule 1).
+#[derive(Debug, Clone, Copy)]
+pub struct Deadline {
+    started: std::time::Instant,
+    budget: Duration,
+}
+
+impl Deadline {
+    pub fn start(budget: Duration) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            budget,
+        }
+    }
+
+    /// The time left for a downstream call, less the reserve the answer
+    /// itself needs. `None` when the path has run out of time.
+    pub fn remaining(&self) -> Option<Duration> {
+        let left = self.budget.saturating_sub(self.started.elapsed());
+        // The last call on the path leaves room to persist and answer.
+        left.checked_sub(ANSWER_RESERVE)
+    }
+
+    /// Whether the path is out of time.
+    pub fn expired(&self) -> bool {
+        self.budget.saturating_sub(self.started.elapsed()) < ANSWER_RESERVE
+    }
+
+    /// The time the path has taken so far.
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+// ── What the peers say ─────────────────────────────────────────────────────
+
+/// The credit engine's answer to one authorization.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+pub struct Decision {
+    /// Lending's decision id.
+    pub id: Uuid,
+    pub outcome: String,
+    /// The amount the engine approved; zero on a decline.
+    pub approved_amount: Decimal,
+    pub tranche: Option<String>,
+    /// The engine's own decline reason.
+    pub decline_reason: Option<String>,
+    /// The certificate the decision enforced.
+    pub certificate_id: Uuid,
+}
+
+/// What the switch learned about the card before asking anything.
+#[derive(Debug, Clone)]
+pub struct CardFacts {
+    pub card_id: Uuid,
+    pub cardholder_id: Uuid,
+    /// `active`, `suspended`, `inactive`, `disabled`, `pending_creation`.
+    pub status: String,
+}
+
+// ── The rules, as pure functions ───────────────────────────────────────────
+
+/// Rule 6: only an `active` card reaches the decision. A `suspended` card
+/// is a frozen one and declines before lending is asked.
+pub fn card_gate(status: &str) -> Result<(), DeclineReason> {
+    match status {
+        "active" => Ok(()),
+        "suspended" => Err(DeclineReason::FrozenCard),
+        _ => Err(DeclineReason::CardNotActive),
+    }
+}
+
+/// Rule 7's first half and rule 2: turn the credit engine's answer into the
+/// path's next step. A decline ends the path (the ledger is never called);
+/// an approval must still win its hold before it may be returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreditVerdict {
+    /// The engine approved `amount`, which the hold must now reserve.
+    Approved { amount: Decimal, decision: Decision },
+    /// The engine declined; the path ends with no hold.
+    Declined(DeclineReason),
+}
+
+/// Interpret the credit engine's answer. The outcome vocabulary is
+/// lending's (`approve`, `approve_partial`, `decline`).
+pub fn interpret_decision(decision: &Decision) -> CreditVerdict {
+    match decision.outcome.as_str() {
+        "approve" | "approve_partial" => CreditVerdict::Approved {
+            amount: decision.approved_amount,
+            decision: decision.clone(),
+        },
+        "decline" => match decision.decline_reason.as_deref() {
+            // Lending names the limit when the limit is the reason.
+            Some("insufficient_availability") | Some("insufficient_funds") => {
+                CreditVerdict::Declined(DeclineReason::InsufficientFunds)
+            }
+            _ => CreditVerdict::Declined(DeclineReason::DeclinedByCreditEngine),
+        },
+        // An answer the switch does not understand is never an approval.
+        _ => CreditVerdict::Declined(DeclineReason::DecisionUnavailable),
+    }
+}
+
+/// Rule 2: an approval is returned only after the ledger confirmed the hold.
+/// A hold that was refused, or that did not arrive in time, turns the
+/// approval into a decline; nothing is released because nothing was held.
+pub fn confirm_hold(
+    hold: Option<Result<Uuid, HoldError>>,
+    deadline: &Deadline,
+) -> Result<Uuid, DeclineReason> {
+    match hold {
+        Some(Ok(id)) => Ok(id),
+        Some(Err(HoldError::InsufficientFunds)) => Err(DeclineReason::InsufficientFunds),
+        Some(Err(HoldError::Refused(_))) | Some(Err(HoldError::Unreachable(_))) => {
+            Err(DeclineReason::HoldNotPlaced)
+        }
+        // No answer before the deadline: a late hold would be a reservation
+        // nobody records, so it is declined and never confirmed late.
+        None if deadline.expired() => Err(DeclineReason::HoldNotPlaced),
+        None => Err(DeclineReason::HoldNotPlaced),
+    }
+}
+
+/// What the ledger said about a hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldError {
+    /// The ledger's own availability check refused (balance less active
+    /// holds does not cover the amount).
+    InsufficientFunds,
+    /// The ledger refused for any other reason (a mismatched denomination,
+    /// a conflict on the idempotency key, an unknown account).
+    Refused(String),
+    /// The ledger could not be reached, or did not answer in time.
+    Unreachable(String),
+}
+
+/// The assembled answer for one authorization.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AuthorisationAnswer {
+    /// The switch's record id.
+    pub id: Uuid,
+    /// The network's reference, echoed back.
+    pub external_ref: String,
+    pub card_id: Uuid,
+    pub outcome: String,
+    pub response_code: String,
+    pub decline_reason: Option<String>,
+    pub amount: Decimal,
+    pub approved_amount: Decimal,
+    pub denomination: String,
+    pub decision_id: Option<Uuid>,
+    pub certificate_id: Option<Uuid>,
+    pub hold_id: Option<Uuid>,
+    pub latency_ms: i32,
+}
+
+/// The answer for a decline the switch produced on its own (the card gate,
+/// an invalid request, a missing line) - no decision was ever asked.
+///
+/// The id is the nil placeholder: this answer has no row yet. The record
+/// written for it replaces the id, and only a record read back from the
+/// database carries a real one.
+pub fn local_decline(
+    req: &AuthorisationRequest,
+    reason: DeclineReason,
+    latency_ms: i32,
+) -> AuthorisationAnswer {
+    AuthorisationAnswer {
+        id: Uuid::nil(),
+        external_ref: req.external_ref.clone(),
+        card_id: req.card_id,
+        outcome: "declined".into(),
+        response_code: reason.response_code().into(),
+        decline_reason: Some(reason.as_str().into()),
+        amount: req.amount,
+        approved_amount: Decimal::ZERO,
+        denomination: req.denomination.clone(),
+        decision_id: None,
+        certificate_id: None,
+        hold_id: None,
+        latency_ms,
+    }
+}
+
+// ── The request ────────────────────────────────────────────────────────────
+
+/// One authorization as a network asks for it.
+///
+/// The card is named by its id (the PCI-safe token every external system
+/// uses for a card). The funding account and the credit line are issuer-side
+/// configuration of the card's product: the ledger account the hold reserves
+/// against, and the line the decision is asked for. The switch verifies
+/// both belong to this tenant and never derives funding policy itself.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct AuthorisationRequest {
+    /// The network's reference for this transaction. The idempotency key: a
+    /// re-send returns the recorded answer.
+    pub external_ref: String,
+    pub card_id: Uuid,
+    /// The ledger account the hold reserves against.
+    pub account_id: Uuid,
+    /// The credit line the decision is asked for.
+    pub line_id: Uuid,
+    pub amount: Decimal,
+    pub denomination: String,
+    #[serde(default)]
+    pub merchant: Option<String>,
+}
+
+impl AuthorisationRequest {
+    /// Rule: the request must be well-formed before anything is read. A
+    /// non-positive amount or a blank reference never reaches the card.
+    pub fn validate(&self) -> Result<(), DeclineReason> {
+        if self.amount <= Decimal::ZERO {
+            return Err(DeclineReason::InvalidRequest);
+        }
+        if self.external_ref.trim().is_empty() {
+            return Err(DeclineReason::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+// ── Capture and presentment ────────────────────────────────────────────────
+
+/// Where an approved authorization stands on its way to settlement.
+///
+/// The record's `capture_state` column holds these names, and every
+/// transition is a guarded UPDATE from the state named here, so two
+/// presentments of one authorization cannot both move it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureState {
+    /// Approved and awaiting its presentment; the authorization hold is live.
+    AwaitingPresentment,
+    /// The authorization hold was released and the capture hold is not yet
+    /// confirmed. The only state a crash can leave behind, and a retry
+    /// converges from it.
+    Releasing,
+    /// Settled: the reservation is exactly the settled amount.
+    Captured,
+    /// No presentment arrived in time; the hold was released and nothing
+    /// replaced it.
+    Expired,
+}
+
+impl CaptureState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AwaitingPresentment => "awaiting_presentment",
+            Self::Releasing => "releasing",
+            Self::Captured => "captured",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+/// Why a presentment was refused. The hold is untouched in every case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureRefusal {
+    /// The settled amount is not positive or exceeds what was approved.
+    AmountOutsideApproval,
+    /// The authorization is not awaiting a presentment: it was declined,
+    /// it has already been captured, or it expired.
+    NotAwaitingPresentment(CaptureState),
+    /// No authorization carries this reference.
+    UnknownAuthorization,
+}
+
+/// How a presentment settles an approved authorization. The ledger
+/// releases a hold in full, so settling for less than was approved is
+/// two ordered calls: release the authorization hold, then place a
+/// capture hold for the settled amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePlan {
+    /// The settled amount equals the approved amount: there is no excess,
+    /// so the authorization hold is kept and nothing is released.
+    KeepHold,
+    /// Release the authorization hold, which frees `excess`, and place a
+    /// capture hold for the settled amount.
+    ReleaseAndRehold { excess: Decimal },
+}
+
+/// Rule 1 and rule 3 of capture: the settled amount must sit inside the
+/// approval, and only an authorization awaiting its presentment may be
+/// captured. A refusal never changes the hold.
+pub fn plan_capture(
+    approved_amount: Decimal,
+    settled_amount: Decimal,
+    state: CaptureState,
+) -> Result<CapturePlan, CaptureRefusal> {
+    if state != CaptureState::AwaitingPresentment {
+        return Err(CaptureRefusal::NotAwaitingPresentment(state));
+    }
+    if settled_amount <= Decimal::ZERO || settled_amount > approved_amount {
+        return Err(CaptureRefusal::AmountOutsideApproval);
+    }
+    if settled_amount == approved_amount {
+        return Ok(CapturePlan::KeepHold);
+    }
+    Ok(CapturePlan::ReleaseAndRehold {
+        excess: approved_amount - settled_amount,
+    })
+}
+
+/// The presentment window: an approved authorization with no capture older
+/// than this expires and releases its hold. The same window as
+/// `cards::AUTH_MAX_AGE`, in the standard library's `Duration` so it
+/// compares against the path's own clock.
+pub const PRESENTMENT_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Rule 5 of capture: whether an approved authorization with no presentment
+/// has run out of time and must release its hold.
+pub fn presentment_overdue(age: Option<Duration>) -> bool {
+    match age {
+        Some(age) => age > PRESENTMENT_WINDOW,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(amount: &str) -> AuthorisationRequest {
+        AuthorisationRequest {
+            external_ref: "net-1".into(),
+            card_id: Uuid::new_v4(),
+            account_id: Uuid::new_v4(),
+            line_id: Uuid::new_v4(),
+            amount: Decimal::from_str_exact(amount).unwrap(),
+            denomination: "USD".into(),
+            merchant: None,
+        }
+    }
+
+    fn approved(amount: &str) -> Decision {
+        Decision {
+            id: Uuid::new_v4(),
+            outcome: "approve".into(),
+            approved_amount: Decimal::from_str_exact(amount).unwrap(),
+            tranche: Some("securities".into()),
+            decline_reason: None,
+            certificate_id: Uuid::new_v4(),
+        }
+    }
+
+    #[test]
+    fn only_an_active_card_reaches_the_decision() {
+        assert_eq!(card_gate("active"), Ok(()));
+    }
+
+    #[test]
+    fn a_frozen_card_declines_before_anyone_is_asked() {
+        assert_eq!(card_gate("suspended"), Err(DeclineReason::FrozenCard));
+    }
+
+    #[test]
+    fn every_other_state_declines_as_not_active() {
+        for s in ["inactive", "disabled", "pending_creation", "unknown"] {
+            assert_eq!(card_gate(s), Err(DeclineReason::CardNotActive), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_full_approval_carries_the_amount_to_hold() {
+        let d = approved("25.00");
+        match interpret_decision(&d) {
+            CreditVerdict::Approved { amount, decision } => {
+                assert_eq!(amount, Decimal::from(25));
+                assert_eq!(decision.certificate_id, d.certificate_id);
+            }
+            other => panic!("expected an approval, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_partial_approval_holds_only_what_was_approved() {
+        let mut d = approved("10.00");
+        d.outcome = "approve_partial".into();
+        match interpret_decision(&d) {
+            CreditVerdict::Approved { amount, .. } => assert_eq!(amount, Decimal::from(10)),
+            other => panic!("expected a partial approval, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_decline_from_the_limit_is_insufficient_funds() {
+        let mut d = approved("0");
+        d.outcome = "decline".into();
+        d.approved_amount = Decimal::ZERO;
+        d.decline_reason = Some("insufficient_availability".into());
+        assert_eq!(
+            interpret_decision(&d),
+            CreditVerdict::Declined(DeclineReason::InsufficientFunds)
+        );
+    }
+
+    #[test]
+    fn a_decline_for_another_reason_is_the_engines_own() {
+        let mut d = approved("0");
+        d.outcome = "decline".into();
+        d.approved_amount = Decimal::ZERO;
+        d.decline_reason = Some("line_frozen".into());
+        assert_eq!(
+            interpret_decision(&d),
+            CreditVerdict::Declined(DeclineReason::DeclinedByCreditEngine)
+        );
+    }
+
+    #[test]
+    fn an_answer_the_switch_does_not_understand_is_never_an_approval() {
+        let mut d = approved("25.00");
+        d.outcome = "approved_by_someone".into();
+        assert_eq!(
+            interpret_decision(&d),
+            CreditVerdict::Declined(DeclineReason::DecisionUnavailable)
+        );
+    }
+
+    #[test]
+    fn no_hold_no_approval() {
+        let d = Deadline::start(AUTH_DEADLINE);
+        let hold = Some(Err(HoldError::Refused("denomination mismatch".into())));
+        assert_eq!(confirm_hold(hold, &d), Err(DeclineReason::HoldNotPlaced));
+    }
+
+    #[test]
+    fn an_unreachable_ledger_is_a_hold_not_placed() {
+        let d = Deadline::start(AUTH_DEADLINE);
+        let hold = Some(Err(HoldError::Unreachable("connection refused".into())));
+        assert_eq!(confirm_hold(hold, &d), Err(DeclineReason::HoldNotPlaced));
+    }
+
+    #[test]
+    fn a_ledger_refusal_for_availability_is_insufficient_funds() {
+        let d = Deadline::start(AUTH_DEADLINE);
+        let hold = Some(Err(HoldError::InsufficientFunds));
+        assert_eq!(
+            confirm_hold(hold, &d),
+            Err(DeclineReason::InsufficientFunds)
+        );
+    }
+
+    #[test]
+    fn a_confirmed_hold_is_returned() {
+        let d = Deadline::start(AUTH_DEADLINE);
+        let id = Uuid::new_v4();
+        assert_eq!(confirm_hold(Some(Ok(id)), &d), Ok(id));
+    }
+
+    #[test]
+    fn a_hold_that_never_answers_declines() {
+        let d = Deadline::start(AUTH_DEADLINE);
+        assert_eq!(confirm_hold(None, &d), Err(DeclineReason::HoldNotPlaced));
+    }
+
+    #[test]
+    fn the_deadline_is_shared_and_runs_out() {
+        let d = Deadline::start(Duration::from_millis(500));
+        // Early on there is time left, less the answer reserve.
+        let first = d.remaining().unwrap();
+        assert!(first <= Duration::from_millis(350));
+        assert!(first > Duration::from_millis(300));
+    }
+
+    #[test]
+    fn the_deadline_expires_from_the_first_millisecond() {
+        let d = Deadline::start(Duration::from_millis(100));
+        // A budget smaller than the answer reserve is already expired.
+        assert!(d.expired());
+        assert!(d.remaining().is_none());
+    }
+
+    #[test]
+    fn a_local_decline_names_no_decision() {
+        let r = req("25.00");
+        let a = local_decline(&r, DeclineReason::FrozenCard, 3);
+        assert!(a.id.is_nil(), "a produced answer has no row yet");
+        assert_eq!(a.outcome, "declined");
+        assert_eq!(a.response_code, response_code::RESTRICTED_CARD);
+        assert!(a.decision_id.is_none());
+        assert!(a.hold_id.is_none());
+        assert_eq!(a.approved_amount, Decimal::ZERO);
+    }
+
+    #[test]
+    fn a_non_positive_amount_is_an_invalid_request() {
+        assert_eq!(req("0").validate(), Err(DeclineReason::InvalidRequest));
+        assert_eq!(req("-5").validate(), Err(DeclineReason::InvalidRequest));
+        assert_eq!(req("25.00").validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_blank_reference_is_an_invalid_request() {
+        let mut r = req("25.00");
+        r.external_ref = "  ".into();
+        assert_eq!(r.validate(), Err(DeclineReason::InvalidRequest));
+    }
+
+    #[test]
+    fn every_reason_carries_a_response_code() {
+        let reasons = [
+            DeclineReason::FrozenCard,
+            DeclineReason::CardNotActive,
+            DeclineReason::UnknownCard,
+            DeclineReason::NoCreditLine,
+            DeclineReason::InsufficientFunds,
+            DeclineReason::DeclinedByCreditEngine,
+            DeclineReason::DecisionUnavailable,
+            DeclineReason::HoldNotPlaced,
+            DeclineReason::InvalidRequest,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for r in reasons {
+            let code = r.response_code();
+            assert_eq!(code.len(), 2, "{} -> {}", r.as_str(), code);
+            seen.insert(code.to_string());
+        }
+        // Nine reasons, and the codes are drawn from the published set.
+        assert!(seen.contains("62"));
+        assert!(seen.contains("91"));
+    }
+
+    // ── Capture and presentment ─────────────────────────────────────────
+
+    fn d(v: i64) -> Decimal {
+        Decimal::from(v)
+    }
+
+    #[test]
+    fn a_presentment_for_the_full_amount_keeps_the_hold() {
+        assert_eq!(
+            plan_capture(d(25), d(25), CaptureState::AwaitingPresentment),
+            Ok(CapturePlan::KeepHold)
+        );
+    }
+
+    #[test]
+    fn a_presentment_for_less_releases_exactly_the_excess() {
+        assert_eq!(
+            plan_capture(d(25), d(18), CaptureState::AwaitingPresentment),
+            Ok(CapturePlan::ReleaseAndRehold { excess: d(7) })
+        );
+    }
+
+    #[test]
+    fn a_presentment_for_more_than_was_approved_is_refused() {
+        assert_eq!(
+            plan_capture(d(25), d(26), CaptureState::AwaitingPresentment),
+            Err(CaptureRefusal::AmountOutsideApproval)
+        );
+    }
+
+    #[test]
+    fn a_presentment_of_nothing_is_refused() {
+        assert_eq!(
+            plan_capture(d(25), d(0), CaptureState::AwaitingPresentment),
+            Err(CaptureRefusal::AmountOutsideApproval)
+        );
+        assert_eq!(
+            plan_capture(d(25), d(-1), CaptureState::AwaitingPresentment),
+            Err(CaptureRefusal::AmountOutsideApproval)
+        );
+    }
+
+    #[test]
+    fn only_an_authorization_awaiting_its_presentment_is_captured() {
+        for s in [
+            CaptureState::Releasing,
+            CaptureState::Captured,
+            CaptureState::Expired,
+        ] {
+            assert_eq!(
+                plan_capture(d(25), d(10), s),
+                Err(CaptureRefusal::NotAwaitingPresentment(s)),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_capture_state_has_its_own_name() {
+        let names = [
+            CaptureState::AwaitingPresentment.as_str(),
+            CaptureState::Releasing.as_str(),
+            CaptureState::Captured.as_str(),
+            CaptureState::Expired.as_str(),
+        ];
+        let distinct: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(distinct.len(), 4);
+        // No dots in a state name (the event vocabulary rule).
+        assert!(names.iter().all(|n| !n.contains('.')));
+    }
+
+    #[test]
+    fn an_unpresented_authorization_expires_after_the_window() {
+        assert!(presentment_overdue(Some(
+            PRESENTMENT_WINDOW + Duration::from_secs(1)
+        )));
+        // Exactly on the window is still inside it.
+        assert!(!presentment_overdue(Some(PRESENTMENT_WINDOW)));
+        assert!(!presentment_overdue(Some(Duration::ZERO)));
+    }
+}

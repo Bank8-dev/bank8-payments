@@ -543,6 +543,37 @@ network assumption, and no shared bearer token floating between services.
     maintenance.
 14. Policy sets are **data** (versioned, shadowable, hot-reloaded) - never
     hidden in compiled code.
+15. **No hold, no approval.** The authorization switch returns an approval
+    only after the ledger confirms the reservation, and asks the ledger
+    only after the credit engine approved. The record names the decision,
+    the certificate it enforced, and the hold, in the same transaction as
+    its audit row and its event.
+16. **A slow authorization declines.** One deadline bounds the whole
+    authorization path and each downstream call receives only the time
+    that remains. An approval that arrives late is still a decline.
+17. **A repeated reference answers once.** `(env_id, external_ref)` is
+    unique on the authorization record, so a replayed network request
+    reads the recorded answer and never decides or reserves a second
+    time.
+18. **The switch decides nothing and moves no money.** Its workload holds
+    exactly two scopes - asking lending for the decision and the ledger
+    for the hold - and an authorization whose card is not `active` is
+    declined before either is asked. An unknown card, a missing credit
+    engine, or a certificate that was not provisioned are declines, never
+    approvals on a guess.
+19. **The reservation after capture is exactly what was settled.** The
+    ledger releases a hold in full, so a capture that settles for less
+    than was approved releases the authorization hold and places a
+    capture hold for the settled amount under its own reference. The
+    record's capture state is guarded, so a capture retried after a crash
+    converges on `captured` rather than releasing twice or holding twice.
+    A presentment for more than was approved is refused and leaves the
+    hold untouched.
+20. **An unpresented authorization stops consuming the limit.** An
+    approved authorization with no presentment inside the window has
+    its hold released and becomes `expired`. The sweep moves the record
+    before it asks the ledger, so an interrupted sweep converges on the
+    next pass and never releases a hold the record still claims.
 
 ---
 

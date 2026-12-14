@@ -151,6 +151,16 @@ pub struct PaymentsConfig {
     /// proxy (workload `bank8-payments-ledger`; CERTFREE-8V - no static
     /// token).
     pub ledger_http: Option<reqwest::Client>,
+    /// Bank8:Lending's public origin, for the credit decision behind a card
+    /// authorization. Derived from the deployment domain like the ledger's.
+    pub lending_url: String,
+    /// Certificate-presenting transport for the authorization switch
+    /// (workload `bank8-payments-switch`; DESIGN.md "The authorization
+    /// switch"). The one identity that asks lending for the decision and
+    /// the ledger for the hold. `None` means the certificate was not
+    /// provisioned: every authorization then declines with
+    /// `decision_unavailable`, never an approval on a weaker channel.
+    pub switch_http: Option<reqwest::Client>,
     /// CAP-9: transport for forwarding movements to an externally-operated
     /// core. `None` means the transport was not provisioned, and forwarding
     /// fails closed rather than booking locally.
@@ -208,6 +218,9 @@ impl PaymentsConfig {
             ledger_url: env::var("BANK8_LEDGER_URL")
                 .unwrap_or_else(|_| format!("https://{}", cfg.platform_domain("bank8:ledger"))),
             ledger_http: None,
+            lending_url: env::var("BANK8_LENDING_URL")
+                .unwrap_or_else(|_| format!("https://{}", cfg.platform_domain("bank8:lending"))),
+            switch_http: None,
             core_forward_http: None,
             stream_family: env::var("BANK8_PAYMENTS_STREAM_FAMILY")
                 .unwrap_or_else(|_| crate::event_streaming::STREAM_FAMILY.into()),
@@ -244,7 +257,7 @@ impl std::fmt::Debug for PaymentsConfig {
             .field("sentin8_auth_issuer", &self.sentin8_auth_issuer)
             .field("func_client", &self.func_client.is_some())
             .field("ledger_http", &self.ledger_http.is_some())
+            .field("switch_http", &self.switch_http.is_some())
             .finish_non_exhaustive()
     }
 }
-

@@ -9,6 +9,7 @@ pub mod admin_data;
 pub mod admin_ui;
 pub mod app_auth;
 pub mod auth;
+pub mod authorisation_switch;
 pub mod b8_flows;
 pub mod calendars;
 pub mod cards;

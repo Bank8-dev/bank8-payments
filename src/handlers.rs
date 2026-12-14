@@ -6,6 +6,10 @@
 //! Payments HTTP handlers - instructions, payments, logics, proxy-back.
 //! .59 (P0 subset).
 
+/// The authorization switch's handlers (DESIGN.md "The authorization
+/// switch") - a cluster of its own beside the flat handler list.
+pub mod authorisations;
+
 use std::sync::Arc;
 
 use axum::{

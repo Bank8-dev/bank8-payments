@@ -30,6 +30,9 @@ use uuid::Uuid;
 pub enum ResourceType {
     AccountLink,
     Card,
+    /// One authorization the switch answered (DESIGN.md "The authorization
+    /// switch"). Emits `approved` and `declined`.
+    CardAuthorisation,
     Cardholder,
     CardOrder,
     Core,
@@ -59,6 +62,7 @@ impl ResourceType {
         match s {
             "account_link" => Ok(Self::AccountLink),
             "card" => Ok(Self::Card),
+            "card_authorisation" => Ok(Self::CardAuthorisation),
             "cardholder" => Ok(Self::Cardholder),
             "card_order" => Ok(Self::CardOrder),
             "core" => Ok(Self::Core),
@@ -89,6 +93,7 @@ impl ResourceType {
         match self {
             Self::AccountLink => "account_link",
             Self::Card => "card",
+            Self::CardAuthorisation => "card_authorisation",
             Self::Cardholder => "cardholder",
             Self::CardOrder => "card_order",
             Self::Core => "core",

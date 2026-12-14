@@ -71,6 +71,17 @@ pub async fn build_state(
             tracing::warn!(error = %e, "payments ledger posting transport unavailable - posting steps degraded")
         }
     }
+    // The authorization switch's transport (DESIGN.md "The authorization
+    // switch"): the `bank8-payments-switch` workload certificate is the one
+    // identity that asks lending for the credit decision and the ledger for
+    // the hold. A missing certificate is a closed path - every authorization
+    // declines with `decision_unavailable` - never a degraded channel.
+    match build_workload_http(&config.sentin8_auth_issuer, "bank8-payments-switch").await {
+        Ok(http) => config.switch_http = Some(http),
+        Err(e) => {
+            tracing::warn!(error = %e, "payments authorization switch transport unavailable - authorizations will decline")
+        }
+    }
     // CERTFREE-4F: the direct Func lanes (module migration + rule
     // execution) present the `payments` workload certificate - Func's
     // cert-first gate resolves it against the registry map. None → the
@@ -319,6 +330,32 @@ pub fn routes(
         .route(
             "/v1/cards/digital",
             post(handlers::issue_standalone_digital),
+        )
+        // The authorization switch (DESIGN.md "The authorization switch"):
+        // the inbound path a network calls, and the read side.
+        .route(
+            "/v1/authorisations",
+            post(handlers::authorisations::authorise),
+        )
+        .route(
+            "/v1/authorisations/{ref}",
+            get(handlers::authorisations::get_authorisation),
+        )
+        // Presentment: settle an approved authorization (DESIGN.md
+        // "Capture and presentment").
+        .route(
+            "/v1/authorisations/{ref}/capture",
+            post(handlers::authorisations::capture),
+        )
+        // The platform Cron's proxy-back fire (DESIGN.md "Schedules and
+        // the maintenance sweep").
+        .route(
+            "/v1/internal/schedules/run",
+            post(handlers::authorisations::internal_schedule_run),
+        )
+        .route(
+            "/v1/cards/{id}/authorisations",
+            get(handlers::authorisations::list_card_authorisations),
         )
         // Card operations - encrypted sessions, PIN (Story )
         .route(

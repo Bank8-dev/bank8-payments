@@ -75,6 +75,7 @@ graph TD
         IN["instructions / state_machine"]
         FL["scheme flows (b8, sepa, tips, swift)"]
         CD["cards / 3DS / mdes / visa_dps"]
+        AS["authorisation switch"]
         MD["mandates / payees"]
         RE["rules engine + versions"]
         FP["files / batches / CLU"]
@@ -101,6 +102,8 @@ graph TD
     D -- "same-tx" --> AJ
     D --> FLW
     D --> LED
+    AS -->|"decision (bounded)"| LND["Bank8:Lending<br/>POST /v1/authorisations"]
+    AS -->|"hold (bounded)"| LED
     FP --> STO
     SSE --> PR --> PG
     PR --> FLW
@@ -141,6 +144,129 @@ sequenceDiagram
 **Sync schemes (B8 on-us, SEPA instant)** follow the same pipeline with
 inline step execution and no Flow round-trip.
 
+**The authorization switch** (`authorisation_switch`) joins a card
+transaction to the credit decision and the reservation. It is the
+inbound endpoint a network or an acquirer calls, and the only
+component that composes three services on the hot path:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant N as Network (or simulator)
+    participant S as Authorization switch (payments)
+    participant L as Bank8:Lending
+    participant D as Bank8:Ledger
+    N->>S: POST /v1/authorisations (card, amount, reference)
+    S->>S: card state (active, not frozen)
+    S->>L: POST /v1/authorisations (line, amount, reference)
+    L-->>S: approve / partial / decline + certificate
+    S->>D: POST /v1/holds (account, amount, reference)
+    D-->>S: hold id
+    S->>S: record + audit + events (one transaction)
+    S-->>N: the answer, with response code and auth code
+    Note over S,D: Every call is bounded by one deadline. A slow answer declines.
+```
+
+Rules the switch enforces (each is a test):
+
+1. **A timeout declines.** One deadline covers the whole path; the
+   lending call and the hold each receive the time that remains. A
+   late approval is still a decline.
+2. **No hold, no approval.** The approval answer is assembled only
+   after the ledger confirms the hold. A refused hold records the
+   authorization as declined, naming the decision it could not fund.
+3. **A repeated reference returns the recorded decision.** The pair
+   `(env_id, external_ref)` is unique; a re-send reads the row and
+   answers without deciding or holding again.
+4. **The reservation is the hold.** The ledger's own idempotency key
+   is `(account, reason, external_ref)`, so a retry that reaches the
+   ledger after the row was recorded finds the hold already placed.
+5. **Every authorization names its decision and its certificate.** The
+   row carries `decision_id` and `certificate_id` from lending's
+   answer, so a dispute reads the limit that was enforced.
+6. **The card's own state gates first.** Only an `active` card reaches
+   the decision. A `suspended` (frozen) card declines before lending
+   is asked and never places a hold.
+7. **A declined decision places no hold.** Lending's decline ends the
+   path: the row records the decline and the ledger is never called.
+
+The decision itself is never made here. The switch reads the card's
+state, asks the credit engine for the decision under its own workload
+identity, places the hold through the ledger's public API, records
+the outcome and answers. A tenant with no credit line for the card's
+customer sees every authorization decline with `no_credit_line`; a
+credit engine that does not answer in time declines with
+`decision_unavailable`. Neither is ever an approval on a guess.
+
+**Capture and presentment.** An approved authorization is a
+reservation, not a sale. The sale is settled when the acquirer presents
+it, and `POST /v1/authorisations/{ref}/capture` turns the reservation
+into the settled amount. The rule the story sets is that the drawn
+amount equals the settled amount: the reservation after capture is
+exactly what was settled, so the excess returns to the limit.
+
+The ledger releases a hold in full and only in full, so the excess is
+released by two ledger calls in order: release the authorization hold,
+then place a capture hold for the settled amount under a reference of
+its own (`card_capture` plus the capture reference). When the settled
+amount equals the approved amount there is no excess and nothing to
+replace, so the authorization hold is kept as it is. The capture
+reference never collides with the authorization reference, so a retried
+capture finds its hold already placed rather than stacking a second.
+
+The two calls leave a window, and the record is what makes the window
+safe. A capture moves the record through guarded states:
+
+```mermaid
+stateDiagram-v2
+    [*] --> approved : the switch approved, hold placed
+    approved --> capturing : presentment accepted, hold released
+    capturing --> captured : capture hold placed for the settled amount
+    approved --> captured : settled equals approved (nothing to replace)
+    approved --> expired : no presentment within the window
+    capturing --> captured : retry (the hold is placed idempotently)
+    captured --> [*]
+    expired --> [*]
+```
+
+Each transition is an `UPDATE ... WHERE capture_state = <expected
+state>`, so two presentments of one authorization cannot both move it,
+and every ledger call is idempotent on its own key, so a capture retried
+after a crash converges on `captured` instead of releasing twice or
+holding twice.
+
+Rules capture enforces (each is a test):
+
+1. **The settled amount is inside the approval.** A presentment of
+   nothing, of a negative amount, or of more than was approved is
+   refused and the hold stays exactly as it was.
+2. **A repeated capture reference returns the recorded capture.** The
+   pair `(env_id, capture_ref)` is unique.
+3. **Only an approved authorization can be captured.** A declined
+   authorization, an expired one, or one already captured answers with
+   its recorded state.
+4. **The excess is released, never more.** The capture hold equals the
+   settled amount; nothing else on the account is touched.
+5. **Expiry releases holds whose presentment never arrives.** An
+   approved authorization older than the presentment window with no
+   capture has its hold released and becomes `expired`, so the limit
+   stops being consumed by a reservation that will never settle.
+
+The capture records the settled amount and when it settled. The DRAW -
+the money movement through lending - is the credit engine's step
+(`bank8-lending`), not this one: the switch settles the reservation
+and names the decision, and lending turns the settled decision into a
+posting. Nothing in payments moves money.
+
+**Schedules and the maintenance sweep.** The service declares its
+maintenance schedules (`authorisation_expiry_check` among them) with a
+`target_config` naming `/v1/internal/schedules/trigger`, but the
+platform's Cron posts a fire to `{internalPath}/schedules/run` with
+`schedule_type` in the body. The service serves that contract at
+`POST /v1/internal/schedules/run`: it dispatches on `schedule_type` to
+the service's own sweeps, and answers a type it does not know with a
+clear refusal instead of running the wrong one.
+
 ## 3. Data Model
 
 55 domain tables in the service's own schema `payments` (all
@@ -152,7 +278,7 @@ same schema. Complete inventory by family:
 |---|---|
 | Instructions | `instructions` (state machine, idempotency_key, input/output JSONB, step_results), `instruction_batches`, `instruction_files`, `instruction_file_specifications` + `_versions` |
 | Payments | `payments` (scheme result records) |
-| Logics | `logics`, `logic_versions` (WASM migration path) |
+| Logics | `logics`, `logic_versions` (WASM migration path) |card_authorisations` (the authorization switch's record), `
 | Routing | `payment_instruments`, `account_links`, `rule_instruments`, `on_us_routes` |
 | Cards | `cardholders` (holder-scoped), `cards` (LVT/ATC accumulators), `card_products`, `card_product_account_ranges`, `card_tokens`, `card_sessions`, `card_orders`, `card_order_batches`, `threeds_records`, `sandbox_simulations` |
 | Mandates | `mandates` (amount_limit), `payees` |
@@ -186,6 +312,7 @@ erDiagram
     card_products ||--o{ card_product_account_ranges : "BIN ranges"
     cards ||--o{ card_tokens : "tokenized"
     cards ||--o{ threeds_records : "challenged"
+    cards ||--o{ card_authorisations : "authorised by"
     cards ||--o{ card_sessions : "sessions"
     card_order_batches ||--o{ card_orders : "batched"
     mandates }o--|| payment_instruments : "draws on"
@@ -236,10 +363,11 @@ targets; `security()` annotations declare the scope per endpoint):
 | Parameters | `/v1/parameters`, `/v1/parameter-values` + `/{id}` | `bank8:payments:parameters:read` |
 | Integrations | `/v1/integrations` + `/{id}`, `/v1/integration-versions` + `/{id}/retry`, `/v1/integrations/callback/{token}`, `/v1/integrations/payment-initiation-apps` | `bank8:payments:integrations:read` / `:write` |
 | Cores | `/v1/cores` + `/{id}`, `/v1/cores/{id}/balance-endpoint`, `/v1/core-versions`, account-ranges | `bank8:payments:cores:read` / `:write` |
-| Cards | `GET/POST /v1/cards`, `GET /v1/cards/{id}`, `…/profile`, `/v1/cards/cardholders/{id}` + `/cards`, `/v1/cards/products/{id}` + `/account-ranges|add-account-ranges|remove-account-ranges`, `/v1/cards/issuance/issue|{id}/replace|get-details|get-pin|update-pin|reset-lvt|reset-pin-attempts`, `/v1/cards/sessions/initiate`, `/v1/cards/card-tokens/{id}`, `/v1/cards/3ds-records/{id}`, `/v1/cards/card-orders`, `/v1/cards/card-order-batches` | `bank8:payments:cards:read` / `:write`, `bank8:payments:issuance:read` / `:write`, `bank8:payments:cardholders:write` |
+| Cards | `GET/POST /v1/cards`, `GET /v1/cards/{id}`, `…/profile`, `/v1/cards/cardholders/{id}` + `/cards`, `/v1/cards/products/{id}` + `/account-ranges|add-account-ranges|remove-account-ranges`, `/v1/cards/issuance/issue|{id}/replace|get-details|get-pin|update-pin|reset-lvt|reset-pin-attempts`, `/v1/cards/sessions/initiate`, `/v1/cards/card-tokens/{id}`, `/v1/cards/3ds-records/{id}`, `/v1/cards/card-orders`, `/v1/cards/card-order-batches`, `POST /v1/cards/{id}/reveal`, `POST /v1/cards/{id}/digital-twin`, `POST /v1/cards/digital` | `bank8:payments:cards:read` / `:write`, `bank8:payments:issuance:read` / `:write`, `bank8:payments:cardholders:write` |
 | Mandates | `GET/POST /v1/mandates` + `/{id}` | `bank8:payments:mandates:read` / `:write` |
 | Payees | `/v1/payees`, `/v1/payees/{id}`, `/v1/payees/search` | mandates-family |
 | Files | `GET/POST /v1/files`, `GET …/{id}`, `POST …/{id}/submit`, `/v1/instruction-files`, `/v1beta/instruction-files/initiate` | `bank8:payments:files:read` / `:write` |
+| Authorization switch | `POST /v1/authorisations` (the hot path), `GET /v1/authorisations/{ref}` (by network reference), `GET /v1/cards/{id}/authorisations` (a card's history), `POST /v1/authorisations/{ref}/capture` (presentment: settle an approved authorization at its settled amount) | `bank8:payments:authorisations:write` / `:read` |
 | File specs | `/v1/instruction-file-specifications`, `/v1beta/instruction-file-specification-versions` + `/validate` | files-family |
 | Tasks/decisions | `GET /v1/tasks` + `/{id}`, `POST …/{id}/claim|approve|reject`, `GET/POST /v1/manual-decisions` + `/{id}`, `POST …/{id}/submit` | decisions-family |
 | Config library | `/v1/templates` + `/{id}/versions|publish`, `/v1/dashboards` + `/{id}/versions`, `/v1/config-packs`, `/v1/app/template-versions|template-presets|dashboard-versions` + `/validate`, `/v1/business-day-definitions`, `/v1/calendars`, `/v1/membership-directory-versions`, `/v1/membership-directory-records/search`, `/v1/records/search` | templates/dashboards/parameters scopes |
@@ -257,6 +385,19 @@ Internal (M2M proxy-back, the Flow contract):
 | `GET /v1/internal/{payments,payment-instruments,account-links,parameters,rules,integrations}/{id}` | Flow steps | data access for step execution |
 | `GET /v1/internal/cards/{id}` / `GET /v1/internal/cards/{id}/velocity` | a composed credit-decision workload | instrument lookup, and the authorization-decision inputs in one read: lifecycle state + LVT/ATC counters. Reads only - no authorization policy lives here; the decision is the caller's product |
 | `POST /v1/internal/authorisations/expire` | Cron/scheme callbacks | authorisation expiry sweep |
+| `POST /v1/internal/schedules/run` | Sentin8:Cron | the platform's proxy-back fire (`schedule_type` in the body): dispatches to the service's own maintenance sweeps; an unknown type is refused, never run as another |
+
+Outbound calls this service makes as a workload (CERTFREE-4V: the
+certificate presented in the TLS handshake is the identity; the
+enroll-published grants in `registration.rs::M2M_GRANTS` authorize the
+scope). Every call is bounded; the switch's deadline is one budget
+shared across the whole authorization path:
+
+| Call | Workload | Target | Contract |
+|---|---|---|---|
+| `POST /v1/authorisations` on Bank8:Lending | `bank8-payments-switch` | the credit decision | `bank8:lending:credit:decisions:write`; idempotent per `(line, external_ref)`; answers with the decision and the certificate it read |
+| `POST /v1/holds` and `DELETE /v1/holds/{id}` on Bank8:Ledger | `bank8-payments-switch` | the reservation | `bank8:ledger:holds:write`; idempotent per `(account, reason, external_ref)`; the hold is what consumes the limit. A hold is released in full and only in full, which is why capture releases and re-places to settle at a lower amount |
+| `POST /v1/postings` on Bank8:Ledger | `bank8-payments-ledger` | money movement | the posting steps' existing transport |
 
 Admin/SDUI: `/v1/admin/ui/{page}` + `/v1/admin/{resource}` (policy-sets/
 relations/attributes shared pages + payments data plane).
@@ -382,10 +523,41 @@ flowchart TD
 - **One physical card has one digital twin.** A twin copies the physical
   card's encrypted number without decrypting it, and a partial unique
   index admits at most one twin per physical card.
+- **The authorization switch never approves without a hold, and never
+  holds without a decision.** The approval answer is assembled only
+  after the ledger confirms the reservation, and the ledger is called
+  only after the credit engine approved. The record carries the
+  decision id, the certificate id and the hold id, written in the same
+  transaction as the audit row and the event, so a crash cannot leave an
+  approval without its evidence or a hold without its record.
+- **A slow authorization declines.** One deadline bounds the whole path
+  and each downstream call receives only the time that remains. The
+  timeout-decline is recorded with its reason, so the rate is a
+  measurable number and not a story.
+- **A repeated reference answers once.** `(env_id, external_ref)` is
+  unique on the authorization record; a re-send reads the recorded
+  answer and neither decides nor holds again.
+- **The reservation after capture is exactly what was settled.** The
+  ledger releases a hold in full, so capture releases the
+  authorization hold and places a capture hold for the settled amount
+  under its own reference. The record's capture state is guarded, so a
+  capture retried after a crash converges on `captured` rather than
+  releasing twice or holding twice, and a presentment for more than was
+  approved is refused with the hold untouched.
 - Rejected defaults: shadow-writing ledger balances; per-handler scope
   checks (step 5 is the only gate); unauthenticated internal endpoints;
   a lifecycle change with no audit row or with an unattributed actor; a
-  card key held as a value; a reveal without a journal row.
+  card key held as a value; a reveal without a journal row; an approval
+  asThe authorization switch**: the path's decisions are pure functions
+  over an injected clock, so the rules are tested without a network -
+  the card-state gate, the deadline arithmetic (a slow decision
+  declines, a slow hold declines, an approval that arrives after the
+  deadline is a decline), the repeated-reference short-circuit, and
+  the answer assembly (no hold, no approval). A scripted decision
+  source and a scripted ledger stand in for lending and the ledger, so
+  the tests prove the switch's own behaviour and not the peers'.
+- **sembled before the hold is confirmed; an unbounded call on the
+  authorization path; a second decision for a repeated reference.
 
 ## 9. Testing Strategy
 

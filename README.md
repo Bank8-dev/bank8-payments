@@ -5,9 +5,10 @@
 [![Website](https://img.shields.io/badge/website-bank8.dev-1a73e8.svg)](https://bank8.dev)
 
 Payment orchestration: instructions, scheme flows (B8/SEPA/TIPS/SWIFT,
-ISO 20022), cards (issuing + lifecycle + 3-D Secure), mandates, rule
-engine, files, and the manual-decision task loop - delegating step
-execution to Sentin8:Flow and money movement to Bank8:Ledger.
+ISO 20022), cards (issuing + lifecycle + 3-D Secure + the
+authorization switch), mandates, rule engine, files, and the
+manual-decision task loop - delegating step execution to Sentin8:Flow
+and money movement to Bank8:Ledger.
 
 ## Summary
 

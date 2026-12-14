@@ -23,6 +23,8 @@ const SERVICE: &str = "bank8:payments";
 const HANDLER_ACTIONS: &[&str] = &[
     "bank8:payments:account-links:read",
     "bank8:payments:account-links:write",
+    "bank8:payments:authorisations:read",
+    "bank8:payments:authorisations:write",
     "bank8:payments:audit:read",
     "bank8:payments:calendars:read",
     "bank8:payments:calendars:write",

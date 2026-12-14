@@ -21,6 +21,8 @@ mod app_auth;
 #[allow(dead_code)]
 mod auth;
 #[allow(dead_code)]
+mod authorisation_switch;
+#[allow(dead_code)]
 mod b8_flows;
 #[allow(dead_code)]
 mod calendars;

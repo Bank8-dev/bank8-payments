@@ -120,6 +120,8 @@ vertical. It delivers:
 | Orders & batches | Card orders (individual + batch) cover bulk issuance (e.g. corporate fleet); batches group orders into manufacturing runs |
 | Profiles | Each card binds a card profile; products carry issuing plans (`card_profile_id`, `bin_prefix`, `default_expiry_months`) and expiry plans (`expiry_months`, `expiry_policy`, `auto_renewal`) |
 | Cardholder protection | Cardholder data is holder-scoped: only the holder (or authorized staff) sees it |
+| Authorization switch | An inbound authorization is answered by composing three services: the card's own state gates first, the credit decision comes from Bank8:Lending, and the reservation is a Bank8:Ledger hold. A slow answer declines; an approval is returned only after the hold is confirmed; a repeated reference returns the first answer |
+| Capture and presentment | An approved authorization is a reservation, not a sale. When the acquirer presents it, the reservation is settled at the settled amount: the excess returns to the limit, a presentment of more than was approved is refused, and an approved authorization that is never presented expires and releases its hold |
 
 ### 3.4 Mandates & payees
 
@@ -196,6 +198,8 @@ operations plus specific flows:
 | `instruction_logic:created` / `:updated` / `:wasmmigrated` | Logic lifecycle + WASM migration |
 | `payment_instrument` / `account_link` | Routing catalogue changes |
 | `card` (+ `cards:encrypted`) / `cardholder` / `card_order` / `three_ds_record` | Card domain changes |
+| `card_authorisation` (+ `:approved` / `:declined`) | The authorization switch answered a network request - approved with its hold, or declined with its reason (card state, credit decision, hold refused, timeout) |
+| `card_authorisation` `:captured` / `:expired` | A presentment settled an approved authorization at its settled amount, or no presentment arrived in time and its hold was released |
 | `core` / `core_version` | Core banking connection changes |
 | `file` / `instruction_file` | File intake/processing changes |
 | `integration` / `integration_version` | Scheme gateway configuration changes |
@@ -242,6 +246,23 @@ operations plus specific flows:
 11. **Re-drive is effectively-once.** The worker's terminal-state skip plus
     guarded SQL means a redelivered instruction event can never
     double-execute a step.
+12. **An approval is never returned without a hold.** The authorization
+    switch confirms the ledger reservation before it answers, and the
+    ledger is called only after the credit engine approved. The record
+    names the decision and the certificate it enforced.
+13. **A slow authorization declines.** One deadline bounds the whole
+    authorization path. A wrong approval costs money and a charge-off;
+    a decline costs one annoyed customer.
+14. **A repeated reference answers once.** A network re-send of an
+    authorization returns the recorded answer and never decides or
+    reserves a second time.
+15. **The drawn amount equals the settled amount.** After a capture the
+    reservation is exactly what settled; the excess returns to the
+    limit. A presentment for more than was approved is refused and
+    leaves the hold untouched.
+16. **An unpresented authorization stops consuming the limit.** An
+    approved authorization that is never presented expires, and its hold
+    is released.
 
 ## 6. Target-User Roles & Use Cases
 
@@ -285,7 +306,8 @@ operations plus specific flows:
 | Sentin8:Bus | Durable event delivery; the SSE stream the embedded worker consumes |
 | Sentin8:Auth | Token verification; certificate identity (CERTFREE-4V) for machine calls |
 | Sentin8:Policy (Shield) | The authorization decision on every request and step execution |
-| Bank8:Ledger | Every posting/money movement (public API only) |
+| Bank8:Ledger | Every posting/money movement (public API only); the reservation a card authorization places (public hold API) |
+| Bank8:Lending | The credit decision behind a card authorization (public API only); the decision is the credit product's, never made here |
 | Sentin8:Storage | ISO file archives and confirmation payloads |
 | Sentin8:Stat | Metric ingest / telemetry |
 | Sentin8:Sys | Central audit ingest via the journal pusher |
@@ -319,6 +341,20 @@ operations plus specific flows:
     records every action.
 11. Each capability in §2 is operable through the dashboard admin pages
     and/or the BFF-proxied API - no operator needs direct database access.
+12. An authorization for an active card is approved only when the credit
+    engine approved and the ledger hold was placed; the record names the
+    decision, the certificate and the hold.
+13. An authorization for a frozen card is declined and the credit engine
+    is never asked; an authorization whose decision or hold does not
+    arrive in time is declined with the timeout reason recorded.
+14. The same network reference sent twice returns one answer: one
+    decision, one hold, one record.
+15. A presentment that settles less than was approved leaves a
+    reservation equal to the settled amount; one that settles more is
+    refused with the hold unchanged; the same capture reference sent
+    twice returns the first capture.
+16. An approved authorization with no presentment inside the window
+    expires and releases its hold.
 
 ## 10. Open Business Questions
 

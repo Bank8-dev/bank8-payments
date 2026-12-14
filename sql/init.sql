@@ -1053,3 +1053,75 @@ CREATE INDEX IF NOT EXISTS idx_payments_rule_set_rules_env
     ON payments.rule_set_rules (env_id, rule_set_id);
 
 SELECT payments.enable_rls('payments.rule_set_rules');
+
+-- ──────────────────────────────────────────────────────────────────────────
+-- The authorization switch's record.
+--
+-- One row per authorization a network asks for. The pair
+-- (env_id, external_ref) is the idempotency key: a re-sent reference reads
+-- the recorded answer and never decides or reserves a second time.
+--
+-- The row is the audit spine a dispute reads. It names the credit engine's
+-- decision and the certificate that decision enforced, and the ledger hold
+-- that reserved the approved amount. An approval is assembled only after the
+-- hold is confirmed, so an approved row always carries its hold.
+--
+-- The capture columns are part of the shape from the first day: capture
+-- turns an approved row into a settled one by updating it, and a schema
+-- without them would need a migration the platform does not allow.
+-- ──────────────────────────────────────────────────────────────────────────
+
+CREATE TABLE IF NOT EXISTS payments.card_authorisations (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id              UUID NOT NULL,
+    -- The network's reference, and the idempotency key.
+    external_ref        TEXT NOT NULL,
+    card_id             UUID NOT NULL REFERENCES payments.cards(id),
+    cardholder_id       UUID NOT NULL REFERENCES payments.cardholders(id),
+    -- The credit line the decision was asked for. Lending's id, held by
+    -- value: cross-service identity is by value, never a foreign key.
+    line_id             UUID,
+    -- The ledger account the hold reserves against. Capture re-places the
+    -- hold on a later request, when the authorization request is no longer
+    -- at hand, so the record carries the account itself.
+    account_id         UUID NOT NULL,
+    outcome             TEXT NOT NULL CHECK (outcome IN ('approved', 'declined')),
+    -- The response code the network receives, from the published code set.
+    response_code       TEXT NOT NULL,
+    -- The switch's own reason vocabulary, for the record and the notice.
+    decline_reason      TEXT,
+    amount              NUMERIC(28,10) NOT NULL CHECK (amount > 0),
+    approved_amount     NUMERIC(28,10) NOT NULL DEFAULT 0 CHECK (approved_amount >= 0),
+    denomination        TEXT NOT NULL,
+    merchant            TEXT,
+    -- The credit engine's answer, and the limit it enforced.
+    decision_id         UUID,
+    certificate_id      UUID,
+    -- The ledger hold that reserves the approved amount.
+    hold_id              UUID,
+    -- The capture reference, once the acquirer presents the authorization.
+    -- NULL until then; the unique key below treats NULL as distinct, so
+    -- unpresented authorizations never collide.
+    capture_ref         TEXT,
+    -- Capture state: awaiting_presentment | releasing | captured | expired.
+    -- Every transition is a guarded UPDATE from the state named in
+    -- `authorisation_switch::CaptureState`, so two presentments cannot both
+    -- move one authorization.
+    capture_state       TEXT NOT NULL DEFAULT 'awaiting_presentment'
+                        CHECK (capture_state IN
+                               ('awaiting_presentment', 'releasing', 'captured', 'expired')),
+    -- Capture detail: the settled amount and when the hold was released.
+    captured_amount     NUMERIC(28,10) NOT NULL DEFAULT 0 CHECK (captured_amount >= 0),
+    captured_at         TIMESTAMPTZ,
+    hold_released_at    TIMESTAMPTZ,
+    latency_ms          INT NOT NULL DEFAULT 0,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (env_id, external_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_payments_card_authorisations_card
+    ON payments.card_authorisations (card_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_card_authorisations_capture
+    ON payments.card_authorisations (env_id, capture_ref)
+    WHERE capture_ref IS NOT NULL;
+SELECT payments.enable_rls('payments.card_authorisations');
