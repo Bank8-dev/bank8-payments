@@ -23,9 +23,9 @@ path = "src/lib.rs"
 [dependencies]
 # Platform SDK pin (RS 2.3) - the only cross-repo dependency; carries the
 # entire shared library workspace behind the `sentin8` facade.
-sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.1.7" }
+sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.1.8" }
 # bank8 namespace facade pin - carries this vertical's contracts/clients.
-bank8 = { git = "https://github.com/Bank8-dev/bank8-sdk", tag = "bank8-v1.1.2" }
+bank8 = { git = "https://github.com/Bank8-dev/bank8-sdk", tag = "bank8-v1.1.3" }
 
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }
@@ -57,9 +57,9 @@ sha2 = "0.10"
 zeroize = "1"
 serde_yaml = "0.9"
 utoipa = { version = "5", features = ["chrono", "uuid", "decimal"] }
-sentin8-cron-sdk = { git = "https://github.com/Sentin8/sentin8-cron", tag = "cron-sdk-v1.0.2" }
-sentin8-flow-sdk = { git = "https://github.com/Sentin8/sentin8-flow", tag = "flow-sdk-v1.0.2" }
-sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "func-sdk-v1.0.3" }
+sentin8-cron-sdk = { git = "https://github.com/Sentin8/sentin8-cron", tag = "cron-sdk-v1.0.3" }
+sentin8-flow-sdk = { git = "https://github.com/Sentin8/sentin8-flow", tag = "flow-sdk-v1.0.3" }
+sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "func-sdk-v1.0.4" }
 
 [dev-dependencies]
 # Shared Sentin8:Policy contract - one copy instead of eight (TST-11).
@@ -67,4 +67,4 @@ sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "fun
 # Pinned by tag like every other shared SDK, NOT by path: CI checks out one
 # repository, so a path dependency into a sibling directory cannot resolve and
 # the build gate fails before a single test runs.
-bank8-policy-harness = { git = "https://github.com/Bank8-dev/bank8-policy-harness", tag = "harness-v1.0.1" }
+bank8-policy-harness = { git = "https://github.com/Bank8-dev/bank8-policy-harness", tag = "harness-v1.0.2" }

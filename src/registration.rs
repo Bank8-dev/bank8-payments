@@ -55,6 +55,13 @@ const M2M_GRANTS: &[M2mGrant] = &[
             // moved onto WASM at all.
             "sentin8:func:write",
             "sentin8:func:execute",
+            // The card key is held by reference in Sentin8:Secrets and read
+            // at the moment a card number is encrypted or revealed. The key
+            // itself is created by an operator, through the console or the
+            // command line: this service never writes it. Without the read
+            // permission the secret store answers 403 and no card number can
+            // be encrypted, so no card can carry details.
+            "sentin8:secrets:secret:read",
         ],
     },
     // Payments emits outbox-first (the shell's 8b relay holds the bus
