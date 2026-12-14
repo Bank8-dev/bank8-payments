@@ -185,6 +185,8 @@ fn row_to_answer(r: &sqlx::postgres::PgRow) -> AuthorisationAnswer {
         certificate_id: r.get("certificate_id"),
         hold_id: r.get("hold_id"),
         latency_ms: r.get("latency_ms"),
+        // The record does not carry the engine's sync state.
+        hold_synced: None,
     }
 }
 
@@ -341,6 +343,13 @@ async fn run(
         }
     };
 
+    // Tell the credit engine which hold reserved its approval. This is
+    // record-keeping AFTER the answer is settled: the hold is real and the
+    // reservation exists, so a slow or unavailable engine here must not
+    // turn a funded approval into a decline, and must not hold the
+    // network's answer. The reference is simply left to be synced again.
+    let hold_synced = sync_hold_to_lending(&http, state, env_id, decision.id, hold_id).await;
+
     // The answer is assembled only now that the hold is confirmed.
     Ok(Outcome::Recorded {
         answer: AuthorisationAnswer {
@@ -360,10 +369,41 @@ async fn run(
             certificate_id,
             hold_id: Some(hold_id),
             latency_ms: latency(),
+            hold_synced: Some(hold_synced),
         },
         card,
     })
 }
+
+/// Tell the credit engine the hold that reserved one of its approvals.
+///
+/// Bounded, and never fatal to the authorization: the answer is already
+/// settled when this runs, so the worst case is a reference that a later
+/// pass syncs. Returns whether the engine recorded it.
+async fn sync_hold_to_lending(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    decision_id: Uuid,
+    hold_id: Uuid,
+) -> bool {
+    let url = format!(
+        "{}/v1/authorisations/{}/hold",
+        state.config.lending_url.trim_end_matches('/'),
+        decision_id
+    );
+    let request = http
+        .post(&url)
+        .json(&serde_json::json!({ "hold_id": hold_id.to_string() }));
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    matches!(
+        tokio::time::timeout(HOLD_SYNC_BUDGET, request.send()).await,
+        Ok(Ok(resp)) if resp.status().is_success()
+    )
+}
+
+/// How long the hold sync may take before it is left for a later pass.
+const HOLD_SYNC_BUDGET: Duration = Duration::from_millis(400);
 
 fn declined_locally(
     answer: AuthorisationAnswer,
@@ -681,6 +721,10 @@ pub struct CaptureRequest {
     pub capture_ref: String,
     /// The amount that actually settled, which must sit inside the approval.
     pub settled_amount: Decimal,
+    /// The acquirer's settlement account: where the drawn amount lands. A
+    /// card draw funds the customer's purchase, so the money leaves the
+    /// line's account for the party that is owed it.
+    pub settlement_account_id: Uuid,
 }
 
 /// The answer to a presentment. `refusal` is set when the presentment was
@@ -697,6 +741,9 @@ pub struct CaptureAnswer {
     pub settled_amount: Option<Decimal>,
     /// The ledger hold that reserves the settled amount once captured.
     pub hold_id: Option<Uuid>,
+    /// Where the draw behind a settled capture stands. The reservation is
+    /// settled either way; this says whether the money moved.
+    pub draw: Option<DrawState>,
     pub refusal: Option<String>,
 }
 
@@ -708,6 +755,7 @@ impl CaptureAnswer {
             capture_state: state.to_string(),
             settled_amount: None,
             hold_id: None,
+            draw: None,
             refusal: None,
         }
     }
@@ -723,6 +771,9 @@ impl CaptureAnswer {
 /// authorization request at hand.
 struct Capturable {
     id: Uuid,
+    /// The credit engine's decision this authorization recorded, which the
+    /// capture asks it to draw.
+    decision_id: Option<Uuid>,
     approved_amount: Decimal,
     hold_id: Uuid,
     account_id: Uuid,
@@ -755,6 +806,7 @@ async fn load_capturable(
     .map_err(err_db)?;
     Ok(row.as_ref().map(|r| Capturable {
         id: r.get("id"),
+        decision_id: r.get("decision_id"),
         approved_amount: r.get("approved_amount"),
         hold_id: r.get::<Option<Uuid>, _>("hold_id").unwrap_or_default(),
         account_id: r.get("account_id"),
@@ -785,6 +837,9 @@ async fn recorded_capture(
         capture_state: r.get("capture_state"),
         settled_amount: Some(r.get::<Decimal, _>("captured_amount")),
         hold_id: r.get("hold_id"),
+        // The record does not carry the draw's state; it lives on the
+        // engine's decision.
+        draw: None,
         refusal: None,
     }))
 }
@@ -1066,14 +1121,100 @@ pub async fn capture(
         tx.commit().await.map_err(err_db)?;
     }
 
+    // Step 4: the draw. The reservation is settled; the credit engine now
+    // turns the approved decision into the money movement, from the line's
+    // account to the acquirer's settlement account. The engine draws a decision at most once
+    // (its own guarded rule), so calling it on every capture attempt is
+    // safe: a retry finds the recorded draw instead of drawing twice.
+    let Some(decision_id) = capturable.decision_id else {
+        // The record carries no decision for the engine to draw. The
+        // reservation is settled; the draw is owed and a later pass
+        // settles it once the decision is known.
+        return Ok(Json(CaptureAnswer {
+            id: Some(capturable.id),
+            external_ref: reference,
+            capture_state: switch::CaptureState::Captured.as_str().to_string(),
+            settled_amount: Some(req.settled_amount),
+            hold_id: Some(settled),
+            draw: Some(DrawState::Owed),
+            refusal: None,
+        }));
+    };
+
+    let draw = draw_on_lending(&http, &state, env_id, decision_id, &req).await;
+
     Ok(Json(CaptureAnswer {
         id: Some(capturable.id),
         external_ref: reference,
         capture_state: switch::CaptureState::Captured.as_str().to_string(),
         settled_amount: Some(req.settled_amount),
         hold_id: Some(settled),
+        draw: Some(draw),
         refusal: None,
     }))
+}
+
+/// Ask the credit engine to draw the approved decision this capture
+/// settled.
+///
+/// Bounded, and reported rather than fatal: the reservation is already
+/// settled when this runs, so a slow or unavailable engine leaves a capture
+/// whose draw is still owed. The answer says so, and a retried capture
+/// re-attempts the draw without settling the reservation a second time.
+async fn draw_on_lending(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    decision_id: Uuid,
+    req: &CaptureRequest,
+) -> DrawState {
+    let url = format!(
+        "{}/v1/authorisations/{}/capture",
+        state.config.lending_url.trim_end_matches('/'),
+        decision_id
+    );
+    // The line's account is the source (lending takes it from the line
+    // itself); the acquirer's settlement account is where the purchase is
+    // paid to.
+    let body = serde_json::json!({
+        "settled_amount": req.settled_amount,
+        "destination_account_id": req.settlement_account_id,
+        "capture_ref": req.capture_ref,
+    });
+    let request = http.post(&url).json(&body);
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    match tokio::time::timeout(DRAW_BUDGET, request.send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => {
+            match resp.json::<serde_json::Value>().await {
+                Ok(v) => DrawState::Posted(
+                    v.get("draw_posting_id")
+                        .and_then(|p| p.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok()),
+                ),
+                Err(_) => DrawState::Unconfirmed,
+            }
+        }
+        // The engine has already drawn this decision: the draw stands.
+        Ok(Ok(resp)) if resp.status() == StatusCode::CONFLICT => DrawState::Posted(None),
+        _ => DrawState::Owed,
+    }
+}
+
+/// How long the draw may take before it is left owed for a later pass.
+const DRAW_BUDGET: Duration = Duration::from_millis(600);
+
+/// Where the draw behind a capture stands. The reservation is settled
+/// either way; this says whether the money moved.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub enum DrawState {
+    /// The engine drew the decision; the posting id is the ledger's when
+    /// the engine reported one.
+    Posted(Option<Uuid>),
+    /// The engine did not answer in time or refused; the draw is still owed.
+    Owed,
+    /// The engine accepted but its answer could not be read; a retried
+    /// capture reads the recorded draw.
+    Unconfirmed,
 }
 
 /// The refusal reason for a refused presentment, in the record's words.

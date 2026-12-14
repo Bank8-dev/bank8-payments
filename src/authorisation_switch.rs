@@ -277,6 +277,13 @@ pub struct AuthorisationAnswer {
     pub certificate_id: Option<Uuid>,
     pub hold_id: Option<Uuid>,
     pub latency_ms: i32,
+    /// Whether the credit engine has been told which hold reserved this
+    /// approval. `Some(false)` marks a reference a later pass must sync;
+    /// `None` means the answer was read back from the record, which does not
+    /// carry the engine's state. An approval is settled before this is known,
+    /// so neither value ever undoes one.
+    #[serde(skip_serializing)]
+    pub hold_synced: Option<bool>,
 }
 
 /// The answer for a decline the switch produced on its own (the card gate,
@@ -304,6 +311,8 @@ pub fn local_decline(
         certificate_id: None,
         hold_id: None,
         latency_ms,
+        // A decline placed no hold, so there is no reference to sync.
+        hold_synced: Some(false),
     }
 }
 
