@@ -3874,6 +3874,336 @@ async fn record_sandbox(
     Ok(row.get("id"))
 }
 
+// ── The ISO 8583 authorization simulator ───────────────────────────────────
+
+/// One run of the authorization simulator: a scene, played against a card
+/// and the line it spends against.
+///
+/// The card is named by its id, which the switch requires. A network names
+/// a card by its account number, and this service stores the number only
+/// encrypted, so the request carries the id beside the number: the role an
+/// issuer's account-number directory plays.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct Iso8583SimulateRequest {
+    /// The scene to play.
+    pub scene: String,
+    /// The card the authorization is for.
+    pub card_id: Uuid,
+    /// The ledger account the hold reserves against.
+    pub account_id: Uuid,
+    /// The credit line the decision is asked for.
+    pub line_id: Uuid,
+    /// The amount, in the currency's major units.
+    pub amount: rust_decimal::Decimal,
+    /// The currency's ISO 4217 alphabetic code, as the switch takes it.
+    pub currency: String,
+    /// The currency's ISO 4217 numeric code, as the wire carries it.
+    pub currency_code: String,
+    /// The card's account number, as the wire carries it.
+    pub pan: String,
+    /// Expiry, as `YYMM`.
+    pub expiry: String,
+    /// The merchant's identifier, as the acceptor field carries it.
+    pub acceptor_id: String,
+    /// The network's reference for this transaction.
+    pub reference: String,
+    /// The amount to approve for a partial approval, when the scene is one.
+    #[serde(default)]
+    pub partial_amount: Option<rust_decimal::Decimal>,
+}
+
+/// The simulator's answer: the messages that passed both ways, the switch's
+/// verdict, and the scene that was played.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Iso8583SimulateResponse {
+    pub id: Uuid,
+    pub simulation_type: String,
+    /// Always `true`: the simulator never contacts a real network.
+    pub simulated: bool,
+    pub scene: String,
+    /// The request as the network sent it.
+    pub request: String,
+    /// The response the network received.
+    pub response: String,
+    /// The response code the response carries.
+    pub response_code: String,
+    /// The outcome the switch decided, in its own words.
+    pub outcome: String,
+    /// The network reference, echoed.
+    pub reference: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `POST /v1/sandbox/cards/iso8583/simulate` - play one authorization scene
+/// against the switch, over the wire format a network uses.
+///
+/// The simulator holds no authority of its own. It forwards the CALLER's
+/// bearer token to the switch, and the switch's own token check and Shield
+/// gate decide whether the authorization is allowed, exactly as if the
+/// caller had sent the request itself. The simulator is reachable only
+/// where the sandbox feature gate is on.
+#[utoipa::path(
+    post,
+    path = "/v1/sandbox/cards/iso8583/simulate",
+    request_body = Iso8583SimulateRequest,
+    responses(
+        (status = 200, description = "The scene's messages and the switch's verdict", body = Iso8583SimulateResponse),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing bank8:payments:sandbox:write"),
+        (status = 503, description = "The sandbox feature gate is off"),
+    ),
+    security(("bank8:payments:sandbox:write" = [])),
+    tag = "sandbox",
+)]
+pub async fn sandbox_simulate_iso8583(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<Iso8583SimulateRequest>,
+) -> Result<Json<Iso8583SimulateResponse>, (StatusCode, String)> {
+    let a = auth::verify_token(&state.config, &headers).await?;
+    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
+    )
+    .await?;
+    let env_id = a.env_id();
+
+    // The caller's own credential, forwarded: the simulator adds none.
+    let caller_token = crate::handlers::bearer_token_of(&headers).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "a signed-in caller is required".to_string(),
+    ))?;
+
+    let scene = parse_scene(&req.scene)?;
+    let settled = match scene {
+        crate::iso8583_simulator::Scene::PartialApproval => req.partial_amount.ok_or((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "partial_amount is required for a partial approval".to_string(),
+        ))?,
+        _ => req.amount,
+    };
+    let amount_minor = minor_units(&req.amount)?;
+    // The amount actually being authorized: the partial amount when the
+    // scene is a partial approval, so the wire carries what is asked for.
+    let settled_minor = minor_units(&settled)?;
+
+    let auth = crate::iso8583_simulator::Authorization {
+        pan: req.pan.clone(),
+        amount_minor: settled_minor.clone(),
+        expiry: req.expiry.clone(),
+        local_transaction_time: chrono::Local::now().format("%y%m%d%H%M").to_string(),
+        acceptor_id: req.acceptor_id.clone(),
+        currency_code: req.currency_code.clone(),
+        reference: req.reference.clone(),
+    };
+    let request = crate::iso8583_simulator::build_authorization_request(
+        crate::iso8583_simulator::MessageType::AuthorizationRequest,
+        &auth,
+    )
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    let request_wire = request.encode();
+
+    // Hand the request to the switch, as the network would: a real request
+    // to the authorization route, on the caller's credential. The slow
+    // scene is not sent at all - a timeout is the network's side of a
+    // switch that does not answer.
+    let verdict = if scene == crate::iso8583_simulator::Scene::SlowResponse {
+        Err("the switch did not answer in time".to_string())
+    } else {
+        send_to_switch(env_id, &caller_token, &req, settled).await
+    };
+
+    // Decode the switch's verdict into the network's response. The scene's
+    // own code applies only when the switch ANSWERED with a decline. A
+    // switch that could not be reached, or refused to read the request, is
+    // `91` whatever the scene intended: reporting an approval because a
+    // scene was meant to approve, when nothing approved it, would be a
+    // false success.
+    let (code, outcome, approved_minor) = match &verdict {
+        Ok(v) if v.outcome == "approved" => (
+            crate::iso8583_simulator::ResponseCode::Approved,
+            v.outcome.clone(),
+            v.approved_amount,
+        ),
+        Ok(v) => (
+            scene.response_code(),
+            v.outcome.clone(),
+            rust_decimal::Decimal::ZERO,
+        ),
+        Err(reason) => (
+            crate::iso8583_simulator::ResponseCode::IssuerInoperative,
+            reason.clone(),
+            rust_decimal::Decimal::ZERO,
+        ),
+    };
+    let mut response_auth = auth.clone();
+    response_auth.amount_minor = match &verdict {
+        Ok(_) => minor_units(&approved_minor)?,
+        Err(_) => amount_minor.clone(),
+    };
+    let response = crate::iso8583_simulator::build_response(
+        crate::iso8583_simulator::MessageType::AuthorizationRequest,
+        &response_auth,
+        code,
+    )
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?
+    .encode();
+
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, env_id).await;
+    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
+    let result = serde_json::json!({
+        "scene": req.scene,
+        "request": request_wire,
+        "response": response,
+        "response_code": code.code(),
+        "outcome": outcome,
+    });
+    let id = record_sandbox(&mut conn, env_id, "iso8583_authorization", &input, &result).await?;
+
+    Ok(Json(Iso8583SimulateResponse {
+        id,
+        simulation_type: "iso8583_authorization".into(),
+        simulated: true,
+        scene: req.scene.clone(),
+        request: request_wire,
+        response,
+        response_code: code.code().to_string(),
+        outcome,
+        reference: req.reference.clone(),
+        created_at: chrono::Utc::now(),
+    }))
+}
+
+/// The scene a request names, by the simulator's own words.
+fn parse_scene(s: &str) -> Result<crate::iso8583_simulator::Scene, (StatusCode, String)> {
+    use crate::iso8583_simulator::Scene;
+    let scene = match s.trim() {
+        "approve" => Scene::Approve,
+        "partial_approval" => Scene::PartialApproval,
+        "decline_insufficient_availability" => Scene::DeclineInsufficientAvailability,
+        "decline_frozen_card" => Scene::DeclineFrozenCard,
+        "decline_lost_card" => Scene::DeclineLostCard,
+        "slow_response" => Scene::SlowResponse,
+        other => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("unknown scene '{other}'"),
+            ))
+        }
+    };
+    Ok(scene)
+}
+
+/// An amount in a currency's minor units, as the wire's fixed numeric
+/// field carries it: two decimal places, zero-padded.
+fn minor_units(amount: &rust_decimal::Decimal) -> Result<String, (StatusCode, String)> {
+    use rust_decimal::prelude::ToPrimitive;
+    let cents = amount
+        .checked_mul(rust_decimal::Decimal::from(100))
+        .and_then(|v| v.round().to_i64())
+        .ok_or((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "amount is out of range".to_string(),
+        ))?;
+    if cents <= 0 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "amount must be positive".to_string(),
+        ));
+    }
+    Ok(format!("{cents:012}"))
+}
+
+/// What the switch answered, reduced to what the network needs to know.
+struct SwitchVerdict {
+    outcome: String,
+    approved_amount: rust_decimal::Decimal,
+}
+
+/// Send one authorization to the switch, on the caller's credential.
+async fn send_to_switch(
+    env_id: Uuid,
+    caller_token: &str,
+    req: &Iso8583SimulateRequest,
+    amount: rust_decimal::Decimal,
+) -> Result<SwitchVerdict, String> {
+    let origin = switch_origin();
+    let url = format!("{origin}/v1/authorisations");
+    let body = serde_json::json!({
+        "external_ref": req.reference,
+        "card_id": req.card_id,
+        "account_id": req.account_id,
+        "line_id": req.line_id,
+        "amount": amount,
+        "denomination": req.currency,
+        "merchant": req.acceptor_id,
+    });
+    // The platform's client: it attaches the correlation id, and carries no
+    // workload certificate, so the request authenticates ONLY as the
+    // caller whose token it forwards. The simulator adds no identity.
+    let request = sentin8::middleware::http_client::Sentin8HttpClient::new()
+        .post(&url)
+        .bearer_auth(caller_token)
+        .timeout(crate::authorisation_switch::AUTH_DEADLINE)
+        .json(&body);
+    // Pin the tenant explicitly. The platform client reads it from the
+    // active span when one carries it; the switch must not depend on that
+    // for a money-adjacent call, so the caller's own environment is named.
+    let request = sentin8::middleware::attach_context_to(
+        request,
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| format!("the switch could not be reached: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("the switch's answer could not be read: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("the switch refused the request: {status} {text}"));
+    }
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("the switch's answer is unreadable: {e}"))?;
+    let outcome = v
+        .get("outcome")
+        .and_then(|o| o.as_str())
+        .unwrap_or("declined")
+        .to_string();
+    let approved = v
+        .get("approved_amount")
+        .and_then(|o| {
+            o.as_str().and_then(|s| s.parse().ok()).or_else(|| {
+                o.as_f64()
+                    .and_then(|f| rust_decimal::Decimal::from_f64_retain(f))
+            })
+        })
+        .unwrap_or(rust_decimal::Decimal::ZERO);
+    Ok(SwitchVerdict {
+        outcome: outcome.clone(),
+        approved_amount: approved,
+    })
+}
+
+/// The switch's own origin, derived from the deployment domain as every
+/// peer address is, never hardcoded.
+fn switch_origin() -> String {
+    format!(
+        "https://{}",
+        sentin8::config::Sentin8Config::from_env().platform_domain("bank8:payments")
+    )
+}
+
 fn sandbox_card_result(req: &SandboxSimulateRequest) -> JsonValue {
     serde_json::json!({
         "simulation": "card_transaction",

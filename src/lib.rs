@@ -27,6 +27,8 @@ pub mod idempotency;
 pub mod integrations;
 pub mod interruption;
 pub mod iso8583;
+pub mod iso8583_simulator;
+pub mod iso8583_wire;
 pub mod load_test;
 pub mod mandates;
 pub mod manual_decisions;

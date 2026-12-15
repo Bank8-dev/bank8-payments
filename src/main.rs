@@ -64,6 +64,10 @@ mod interruption;
 #[allow(dead_code)]
 mod iso8583;
 #[allow(dead_code)]
+mod iso8583_simulator;
+#[allow(dead_code)]
+mod iso8583_wire;
+#[allow(dead_code)]
 mod load_test;
 #[allow(dead_code)]
 mod mandates;

@@ -812,6 +812,13 @@ pub fn routes(
             "/v1/sandbox/cards/simulate",
             post(crate::pay_api::sandbox_simulate_card_txn),
         )
+        // The ISO 8583 authorization simulator (DESIGN.md "The ISO 8583
+        // authorization simulator"): plays a scene against the switch over
+        // the wire format a network uses.
+        .route(
+            "/v1/sandbox/cards/iso8583/simulate",
+            post(crate::pay_api::sandbox_simulate_iso8583),
+        )
         .route(
             "/v1/sandbox/credit-transfers/simulate",
             post(crate::pay_api::sandbox_simulate_credit_transfer),

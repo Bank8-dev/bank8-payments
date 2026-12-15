@@ -159,6 +159,7 @@ use crate::templates;
         pay_api::remove_card_product_account_ranges,
         pay_api::list_card_product_account_ranges,
         pay_api::sandbox_simulate_card_txn,
+        pay_api::sandbox_simulate_iso8583,
         pay_api::sandbox_simulate_credit_transfer,
         pay_api::sandbox_simulate_swift_agi,
         pay_api::sandbox_simulate_fedwire,

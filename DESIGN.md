@@ -258,6 +258,50 @@ the money movement through lending - is the credit engine's step
 and names the decision, and lending turns the settled decision into a
 posting. Nothing in payments moves money.
 
+**The ISO 8583 authorization simulator.** The simulator plays the card
+network: it is the outside party that asks the switch for a decision,
+so the authorization path can be exercised without a real one. It lives
+behind the sandbox feature gate, is marked as simulated, and never
+reaches live traffic.
+
+The service had no ISO 8583 codec before this simulator: `iso8583.rs`
+maps an already-parsed message into ISO 20022 and reads no bytes. The
+simulator therefore brings its own codec (`iso8583_wire`), a pure and
+deterministic encoder and decoder for the 1987 edition in ASCII:
+
+- a 4-character message type indicator (`0100` request, `0110`
+  response, `0120` advice, `0130` its response, `0400` reversal, `0410`
+  its response, `0220` presentment, `0230` its response);
+- a primary bitmap of 8 bytes, carried as 16 hex characters, with one
+  bit per field present among fields 2 to 64; a secondary bitmap is
+  carried only when field 1 is set, and the simulator carries none;
+- fixed-length fields verbatim, and variable-length fields with the
+  standard's own length prefix (two digits for field 2, three for field
+  4). The codec encodes exactly the fields it declares and refuses any
+  other field rather than guessing its width.
+
+Encoding and decoding are inverses: a message decoded and encoded
+again reproduces its bytes exactly, which is the conformance the
+simulator's golden fixtures assert. A malformed message - a short
+bitmap, a length prefix that overruns its field, a truncated fixed
+field - is refused rather than repaired.
+
+A real network names a card by its primary account number. The switch
+names a card by its id, and this service stores the account number only
+encrypted, so the simulator does not turn one into the other. Its
+messages carry the account number as the wire format requires, and its
+sandbox request carries the card id with it, as an issuer's
+account-number directory would supply. A request that names no card
+is refused.
+
+Scripted outcomes, each answering with a response code from the
+published set: approve (`00`), partial approval (`00`, for the approved
+amount), decline for insufficient availability (`51`), decline for a
+frozen card (`62`), decline for a lost card (`41`), and a slow response
+that must time out (`91`). The simulator builds the request, hands it
+to the switch, and decodes the switch's answer into a response message
+- so the round trip exercises the codec against the real path.
+
 **Schedules and the maintenance sweep.** The service declares its
 maintenance schedules (`authorisation_expiry_check` among them) with a
 `target_config` naming `/v1/internal/schedules/trigger`, but the
@@ -547,17 +591,9 @@ flowchart TD
 - Rejected defaults: shadow-writing ledger balances; per-handler scope
   checks (step 5 is the only gate); unauthenticated internal endpoints;
   a lifecycle change with no audit row or with an unattributed actor; a
-  card key held as a value; a reveal without a journal row; an approval
-  asThe authorization switch**: the path's decisions are pure functions
-  over an injected clock, so the rules are tested without a network -
-  the card-state gate, the deadline arithmetic (a slow decision
-  declines, a slow hold declines, an approval that arrives after the
-  deadline is a decline), the repeated-reference short-circuit, and
-  the answer assembly (no hold, no approval). A scripted decision
-  source and a scripted ledger stand in for lending and the ledger, so
-  the tests prove the switch's own behaviour and not the peers'.
-- **sembled before the hold is confirmed; an unbounded call on the
-  authorization path; a second decision for a repeated reference.
+  card key held as a value; a reveal without a journal row; an approval assembled before the hold
+  is confirmed; an unbounded call on the authorization path; a second
+  decision for a repeated reference.
 
 ## 9. Testing Strategy
 
@@ -572,6 +608,22 @@ graph TD
   evaluation, routing extraction.
 - **Integration**: posting-type model, event-stream naming + publisher
   identity, the 15 feature gates, policy wiring suites.
+- **The authorization switch**: the path's decisions are pure functions
+  over an injected clock, so the rules are tested without a network -
+  the card-state gate, the deadline arithmetic (a slow decision
+  declines, a slow hold declines, an approval that arrives after the
+  deadline is a decline), the repeated-reference short-circuit, and
+  the answer assembly (no hold, no approval). A scripted decision
+  source and a scripted ledger stand in for lending and the ledger, so
+  the tests prove the switch's own behaviour and not the peers'.
+- **The ISO 8583 simulator**: the codec is proven against an
+  independent fixture - a published worked bitmap decodes to exactly
+  the fields its source names - and by a byte-for-byte round trip, so
+  a self-consistent mistake cannot pass. Every scripted scene is
+  asserted to end in a response code the switch itself answers with.
+  The scene script and the codec are unit-tested; the sandbox route
+  that hands a message to the switch has not been exercised against a
+  live switch, a signed-in caller and a real line.
 - **Deliberately not tested**: live scheme-gateway calls (simulator
   adapters cover the paths), platform transport layers.
 

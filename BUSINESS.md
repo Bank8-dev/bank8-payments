@@ -53,7 +53,7 @@ vertical. It delivers:
 | 20 | Membership directories | Membership directory versions and record search |
 | 21 | Calendars | Business-day definitions and calendars for payment timing |
 | 22 | Recurring payments | Scheduled payments with occurrence generation and sandbox fast-forward |
-| 23 | Sandbox | Simulators: cards, credit transfers, FedNow, SWIFT AGI, instruction resume, scheduled-payment fast-forward |
+| 23 | Sandbox | Simulators: cards, the ISO 8583 card authorization simulator (which plays a scripted authorization over the wire format a network uses, against the switch), credit transfers, FedNow, SWIFT AGI, instruction resume, scheduled-payment fast-forward |
 | 24 | Self-describing ops | Allowed-endpoints, roles, users, audit, metrics (Prometheus + OpenMetrics) |
 | 25 | Admin console | Remote admin pages over the payments data plane (accounts → cards → instructions → rules) |
 | 26 | Domain events | 25 resource types × lifecycle operations (`created`/`updated` + specific flows) on the `bank8:payments:*` family |
@@ -263,6 +263,12 @@ operations plus specific flows:
 16. **An unpresented authorization stops consuming the limit.** An
     approved authorization that is never presented expires, and its hold
     is released.
+17. **A simulator is a sandbox, never a channel.** Simulators are
+    available only where the sandbox feature gate is on, identify
+    themselves as simulated, and never reach live traffic. The
+    authorization simulator holds no authority of its own: it acts on the
+    signed-in caller's authorization, and the switch decides as it would
+    for any request.
 
 ## 6. Target-User Roles & Use Cases
 

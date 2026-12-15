@@ -34,6 +34,14 @@ const SIMULATED_MODULES: &[(&str, &str)] = &[
     ("clu", "CLU configuration-pack import"),
     ("rule_execution", "RULE-engine execution"),
     ("load_test", "Load-test runner"),
+    // The ISO 8583 codec exists for the sandbox authorization simulator. It
+    // is reached only through that simulator's sandbox route, never as a
+    // route of its own.
+    (
+        "iso8583_wire",
+        "ISO 8583 codec for the authorization simulator",
+    ),
+    ("iso8583_simulator", "ISO 8583 authorization simulator"),
 ];
 
 fn src_dir() -> &'static Path {
