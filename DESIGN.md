@@ -556,6 +556,12 @@ flowchart TD
   FORBIDDEN. The reveal is a POST with a journal row committed in the same
   transaction as the read it describes, and the row holds the masked
   number only. The response is never cached.
+- **A customer's card list is their own.** `cards` row security scopes by
+  environment, so `GET /v1/cards` binds the list to the caller's own
+  cardholders for a holder caller: a customer never receives another
+  customer's cards, masked or not. Staff and M2M callers, who work the
+  environment, see it whole. The service-layer filter mirrors the reveal's
+  rule, so the same owner test governs every card read.
 - **The card key is a secret reference, never a stored value.** The
   service holds the NAME of its card key and resolves the value from the
   platform secret store at the moment of use, authenticated by its own

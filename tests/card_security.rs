@@ -24,6 +24,33 @@ use bank8_payments_server::cards::CardEncryption;
 
 const PAN: &str = "4111111111111111";
 
+/// A holder must never receive another holder's cards, even masked.
+///
+/// The `cards` policy scopes by environment only, so the service binds the
+/// list to the caller's own cardholders. This pins that the list keeps its
+/// filter: an edit that drops it would show every customer every card.
+#[test]
+fn the_cards_list_is_scoped_to_the_callers_cardholders() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers.rs");
+    let text = std::fs::read_to_string(src).expect("handlers.rs");
+    let start = text.find("pub async fn list_cards(").expect("list_cards handler");
+    let handler = &text[start..];
+    let end = handler.find("\n}\n").expect("the handler's end");
+    let body = &handler[..end];
+    assert!(
+        body.contains("cards_env_wide"),
+        "the cards list must ask whether the caller sees the environment"
+    );
+    assert!(
+        body.contains("resolve_caller_customer_id"),
+        "the cards list must resolve the caller's customer for a holder"
+    );
+    assert!(
+        body.contains("cardholder_id IN (SELECT id FROM cardholders WHERE customer_id = $1)"),
+        "the cards list must filter to the caller's cardholders, not return the environment"
+    );
+}
+
 fn key() -> Vec<u8> {
     CardEncryption::generate_data_key().into_bytes()
 }

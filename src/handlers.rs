@@ -123,10 +123,12 @@ fn cardholders_env_wide(auth: &crate::auth::AuthContext) -> bool {
 /// Whether the caller may see ALL cards in the environment.
 ///
 /// `cards` row security scopes by ENVIRONMENT only, not by cardholder (the
-/// `cardholders` policy is holder-scoped; the `cards` one is not), so a
-/// plain customer in the environment could read every card row. That is
-/// tolerable for the masked list, and NOT for a card's details: the most
-/// sensitive read in the service binds the card to its owner explicitly.
+/// `cardholders` policy is holder-scoped; the `cards` one is not). Every card
+/// read therefore binds the card to its owner in the service layer: a holder
+/// caller sees only cards whose cardholder belongs to their customer, and
+/// staff and M2M callers see the environment. The masked list is no
+/// exception - a customer never receives another customer's cards, masked or
+/// not.
 fn cards_env_wide(auth: &crate::auth::AuthContext) -> bool {
     cardholders_env_wide(auth)
 }
@@ -4752,13 +4754,34 @@ pub async fn list_cards(
     .await?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut *conn, a.env_id()).await;
-    let sql = format!(
-        "SELECT {CARD_COLUMN_LIST} FROM cards WHERE status <> 'disabled' ORDER BY created_at DESC LIMIT 100"
-    );
-    let rows = sqlx::query(&sql)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(err_db)?;
+    // A holder sees only their OWN cards. The `cards` policy scopes by
+    // environment, not by cardholder, so the service binds the list to the
+    // caller's customer here - the same rule as `list_cardholders`. A
+    // customer must never receive another customer's cards, masked or not.
+    let env_wide = cards_env_wide(&a);
+    let forced_customer_id = if env_wide {
+        None
+    } else {
+        resolve_caller_customer_id(&mut conn, &a).await
+    };
+    let sql = if env_wide {
+        format!(
+            "SELECT {CARD_COLUMN_LIST} FROM cards WHERE status <> 'disabled' ORDER BY created_at DESC LIMIT 100"
+        )
+    } else {
+        format!(
+            "SELECT {CARD_COLUMN_LIST} FROM cards WHERE status <> 'disabled' \
+             AND cardholder_id IN (SELECT id FROM cardholders WHERE customer_id = $1) \
+             ORDER BY created_at DESC LIMIT 100"
+        )
+    };
+    let q = sqlx::query(&sql);
+    let q = if env_wide {
+        q
+    } else {
+        q.bind(forced_customer_id)
+    };
+    let rows = q.fetch_all(&mut *conn).await.map_err(err_db)?;
     Ok(Json(rows.iter().map(row_to_card).collect()))
 }
 
