@@ -535,45 +535,24 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
         policies: POLICIES,
         relations: RELATIONS,
         event_triggers: &[],
-        // Declarative default schedules (SDD §2.4): the well-known
-        // Payments set, previously seeded at boot via
-        // `schedules::seed_default_schedules`, now provisioned by
-        // `vertical enroll`. All fire `/v1/internal/schedules/trigger`
-        // with `scheduleType` distinguishing the run.
+        // Declarative default schedules (SDD §2.4): provisioned by
+        // `vertical enroll`, not seeded at boot. Cron posts to
+        // `{baseUrl}{internalPath}/schedules/run` with the schedule type in
+        // the body, so `internalPath` is the PREFIX, never the full route.
+        //
+        // A schedule is declared here only when a sweep answers its type:
+        // declaring one that nothing runs makes every fire a 400 while the
+        // registration looks complete. The four the product dossier names -
+        // the tips sweeper, the SEPA credit-transfer cutoff, the domestic
+        // credit-transfer run and the stale-instruction cleanup - have no
+        // sweep in this service yet, so they are absent until one exists.
+        // The one that is real: the authorisation expiry sweep, every minute.
         schedules: &[
-            ScheduleDecl {
-                schedule_type: "tips_sweeper",
-                cron_expression: "*/10 * * * *",
-                timezone: "UTC",
-                target_config: r#"{"internalPath": "/v1/internal/schedules/trigger", "scheduleType": "tips_sweeper"}"#,
-                max_retries: 3,
-            },
-            ScheduleDecl {
-                schedule_type: "sepa_ct_daily_cutoff",
-                cron_expression: "0 23 * * *",
-                timezone: "UTC",
-                target_config: r#"{"internalPath": "/v1/internal/schedules/trigger", "scheduleType": "sepa_ct_daily_cutoff"}"#,
-                max_retries: 3,
-            },
-            ScheduleDecl {
-                schedule_type: "b8_credit_transfer_daily",
-                cron_expression: "0 18 * * *",
-                timezone: "UTC",
-                target_config: r#"{"internalPath": "/v1/internal/schedules/trigger", "scheduleType": "b8_credit_transfer_daily"}"#,
-                max_retries: 3,
-            },
             ScheduleDecl {
                 schedule_type: "authorisation_expiry_check",
                 cron_expression: "* * * * *",
                 timezone: "UTC",
-                target_config: r#"{"internalPath": "/v1/internal/schedules/trigger", "scheduleType": "authorisation_expiry_check"}"#,
-                max_retries: 3,
-            },
-            ScheduleDecl {
-                schedule_type: "stale_instruction_cleanup",
-                cron_expression: "0 * * * *",
-                timezone: "UTC",
-                target_config: r#"{"internalPath": "/v1/internal/schedules/trigger", "scheduleType": "stale_instruction_cleanup"}"#,
+                target_config: r#"{"internalPath": "/v1/internal"}"#,
                 max_retries: 3,
             },
         ],
