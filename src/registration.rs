@@ -146,6 +146,15 @@ const M2M_GRANTS: &[M2mGrant] = &[
             // the credit engine and never holds a line.
             "bank8:ledger:holds:read",
             "bank8:ledger:postings:write",
+            // The just-in-time top-up: when the debit account is short, the
+            // switch reads where the shortfall may come from
+            // (`GET /v1/accounts/{id}/funding-places`). The ORDER is the
+            // card product's configuration, never the switch's opinion.
+            // `accounts:read` is what the ledger's account RLS admits an m2m
+            // reader with; `balances:read` is the scope the rate and funding
+            // reads are gated on.
+            "bank8:ledger:accounts:read",
+            "bank8:ledger:balances:read",
         ],
     },
 ];

@@ -192,4 +192,15 @@ fn the_switch_grants_the_debit_path_its_ledger_scopes() {
         text.contains("bank8:ledger:postings:write"),
         "the debit path posts the debit on the spot"
     );
+    // The just-in-time top-up reads where a shortfall may come from. The
+    // account RLS admits an m2m reader on accounts:read; the rate and
+    // funding-place reads are gated on balances:read.
+    assert!(
+        text.contains("bank8:ledger:accounts:read"),
+        "the top-up resolves the customer's own accounts through the ledger"
+    );
+    assert!(
+        text.contains("bank8:ledger:balances:read"),
+        "the top-up reads the effective rate and funding places"
+    );
 }
