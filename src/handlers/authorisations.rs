@@ -574,7 +574,12 @@ async fn run(
 ///
 /// Bounded, and never fatal to the authorization: the answer is already
 /// settled when this runs, so the worst case is a reference that a later
-/// pass syncs. Returns whether the engine recorded it.
+/// pass syncs. Returns whether the engine records the hold.
+///
+/// The engine's endpoint is idempotent per decision: a re-send for a
+/// decision that already carries a hold answers 409 with that fact, which
+/// means the hold IS recorded. Only a genuine refusal, or an unreachable
+/// engine, leaves the reference for the reconciliation sweep.
 async fn sync_hold_to_lending(
     http: &reqwest::Client,
     state: &AppState,
@@ -591,10 +596,24 @@ async fn sync_hold_to_lending(
         .post(&url)
         .json(&serde_json::json!({ "hold_id": hold_id.to_string() }));
     let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
-    matches!(
-        tokio::time::timeout(HOLD_SYNC_BUDGET, request.send()).await,
-        Ok(Ok(resp)) if resp.status().is_success()
-    )
+    let resp = match tokio::time::timeout(HOLD_SYNC_BUDGET, request.send()).await {
+        Ok(Ok(resp)) => resp,
+        _ => return false,
+    };
+    if resp.status().is_success() {
+        return true;
+    }
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        // A decision that already carries a hold is synced. The other
+        // conflict ("it reserved nothing") is not, and stays owed.
+        let body = tokio::time::timeout(HOLD_SYNC_BUDGET, resp.text())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        return body.contains("already carries a hold");
+    }
+    false
 }
 
 /// How long the hold sync may take before it is left for a later pass.
@@ -670,8 +689,8 @@ async fn record(
         r#"INSERT INTO card_authorisations
              (env_id, external_ref, card_id, cardholder_id, line_id, outcome, response_code,
               decline_reason, amount, approved_amount, denomination, merchant,
-              decision_id, certificate_id, hold_id, latency_ms, account_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+              decision_id, certificate_id, hold_id, latency_ms, account_id, hold_synced)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
            RETURNING {ANSWER_COLUMNS}"#
     ))
     .bind(env_id)
@@ -693,6 +712,14 @@ async fn record(
     // The funding account, so a capture on a later request can re-place the
     // hold without the original authorization request.
     .bind(req.account_id)
+    // An approval whose hold the engine has not recorded waits for the
+    // reconciliation sweep. A decline, and an approval the engine already
+    // carries, has nothing to reconcile.
+    .bind(
+        !(answer.outcome == "approved"
+            && answer.decision_id.is_some()
+            && answer.hold_synced == Some(false)),
+    )
     .fetch_one(&mut *tx)
     .await;
 
@@ -1325,6 +1352,20 @@ pub async fn capture(
         // The record carries no decision for the engine to draw. The
         // reservation is settled; the draw is owed and a later pass
         // settles it once the decision is known.
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context_ext(&mut tx, &a).await;
+        sqlx::query(
+            r#"UPDATE card_authorisations
+                  SET draw_state = 'owed', settlement_account_id = $3, updated_at = now()
+                WHERE id = $1 AND env_id = $2"#,
+        )
+        .bind(capturable.id)
+        .bind(env_id)
+        .bind(req.settlement_account_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        tx.commit().await.map_err(err_db)?;
         return Ok(Json(CaptureAnswer {
             id: Some(capturable.id),
             external_ref: reference,
@@ -1337,6 +1378,33 @@ pub async fn capture(
     };
 
     let draw = draw_on_lending(&http, &state, env_id, decision_id, &req).await;
+
+    // Record the draw's state so an owed draw is found by the reconciliation
+    // sweep and a posted one is never retried. The settlement account rides
+    // the record so a later pass can retry without the presentment.
+    let (draw_state, draw_posting_id) = match &draw {
+        DrawState::Posted(posting_id) => ("posted", *posting_id),
+        DrawState::Owed | DrawState::Unconfirmed => ("owed", None),
+    };
+    {
+        let mut tx = state.pool.begin().await.map_err(err_db)?;
+        set_tenant_context_ext(&mut tx, &a).await;
+        sqlx::query(
+            r#"UPDATE card_authorisations
+                  SET draw_state = $3, draw_posting_id = $4, settlement_account_id = $5,
+                      updated_at = now()
+                WHERE id = $1 AND env_id = $2"#,
+        )
+        .bind(capturable.id)
+        .bind(env_id)
+        .bind(draw_state)
+        .bind(draw_posting_id)
+        .bind(req.settlement_account_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        tx.commit().await.map_err(err_db)?;
+    }
 
     Ok(Json(CaptureAnswer {
         id: Some(capturable.id),
@@ -1526,6 +1594,169 @@ async fn expire_unpresented(
     Ok(result)
 }
 
+// ── Reconciliation: the unsynced hold and the owed draw ─────────────────────
+
+/// The result of one reconciliation sweep (BRD-15).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReconcileSweepResult {
+    /// Approved authorizations whose hold the engine had not recorded.
+    pub holds_examined: u64,
+    /// Holds the engine now records.
+    pub holds_synced: u64,
+    /// Holds that could not be synced; the next sweep tries again.
+    pub holds_failed: u64,
+    /// Captured authorizations whose draw was still owed.
+    pub draws_examined: u64,
+    /// Owed draws the engine has now drawn.
+    pub draws_posted: u64,
+    /// Owed draws that could not be drawn; the next sweep tries again.
+    pub draws_failed: u64,
+}
+
+/// Reconcile what the switch left unfinished (DESIGN.md "Reconciliation").
+///
+/// The switch answers the network inside a deadline, so two things are
+/// deliberately left for a later pass rather than failing the answer:
+/// an approval whose hold the credit engine was never told about (its
+/// hold exists, the approval stands, and the engine's decision still
+/// carries no `hold_id`), and a captured reservation whose draw the engine
+/// never made (the reservation is settled, the draw is owed).
+///
+/// This sweep finds both by the state the switch recorded and completes
+/// each through the engine's own idempotent endpoints:
+/// `POST /v1/authorisations/{id}/hold` to record the hold and
+/// `POST /v1/authorisations/{id}/capture` to draw the decision. Both are
+/// idempotent, so a sweep that runs twice, or a retry that races the
+/// engine's own retry, converges instead of duplicating. The sweep never
+/// moves money by any other path, and a call that fails is left for the
+/// next pass rather than guessed at.
+async fn reconcile_unsynced(
+    state: &AppState,
+    env_id: Uuid,
+) -> Result<ReconcileSweepResult, (StatusCode, String)> {
+    let mut result = ReconcileSweepResult {
+        holds_examined: 0,
+        holds_synced: 0,
+        holds_failed: 0,
+        draws_examined: 0,
+        draws_posted: 0,
+        draws_failed: 0,
+    };
+    let Some(http) = state.config.switch_http.clone() else {
+        // Without the certificate-presenting transport nothing can be
+        // completed; the rows stay as they are and the next pass retries.
+        return Ok(result);
+    };
+
+    // Unsynced holds: an approval the engine was never told about. The
+    // approval stands on its hold; only the reference on the engine's
+    // decision is missing.
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+    let unsynced = sqlx::query(
+        r#"SELECT id, decision_id, hold_id, external_ref
+             FROM card_authorisations
+            WHERE env_id = $1
+              AND outcome = 'approved'
+              AND hold_synced = false
+              AND decision_id IS NOT NULL
+              AND hold_id IS NOT NULL
+            ORDER BY created_at
+            LIMIT 200"#,
+    )
+    .bind(env_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    tx.commit().await.map_err(err_db)?;
+    result.holds_examined = unsynced.len() as u64;
+
+    for row in &unsynced {
+        let id: Uuid = row.get("id");
+        let decision_id: Uuid = row.get("decision_id");
+        let hold_id: Uuid = row.get("hold_id");
+        let synced = sync_hold_to_lending(&http, state, env_id, decision_id, hold_id).await;
+        if synced {
+            let mut tx = state.pool.begin().await.map_err(err_db)?;
+            set_tenant_context(&mut tx, env_id).await;
+            sqlx::query(
+                "UPDATE card_authorisations SET hold_synced = true, updated_at = now() \
+                 WHERE id = $1 AND env_id = $2",
+            )
+            .bind(id)
+            .bind(env_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err_db)?;
+            tx.commit().await.map_err(err_db)?;
+            result.holds_synced += 1;
+        } else {
+            result.holds_failed += 1;
+        }
+    }
+
+    // Owed draws: a captured reservation whose draw the engine never made.
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut tx, env_id).await;
+    let owed = sqlx::query(
+        r#"SELECT id, decision_id, captured_amount, settlement_account_id, capture_ref
+             FROM card_authorisations
+            WHERE env_id = $1
+              AND draw_state = 'owed'
+              AND decision_id IS NOT NULL
+              AND captured_amount > 0
+              AND settlement_account_id IS NOT NULL
+            ORDER BY created_at
+            LIMIT 200"#,
+    )
+    .bind(env_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    tx.commit().await.map_err(err_db)?;
+    result.draws_examined = owed.len() as u64;
+
+    for row in &owed {
+        let id: Uuid = row.get("id");
+        let decision_id: Uuid = row.get("decision_id");
+        let settled_amount: Decimal = row.get("captured_amount");
+        let settlement_account_id: Uuid = row.get("settlement_account_id");
+        let capture_ref: Option<String> = row.get("capture_ref");
+        // The engine's idempotent capture endpoint: a re-send of a draw it
+        // already made returns the recorded draw rather than drawing twice.
+        let req = CaptureRequest {
+            capture_ref: capture_ref.unwrap_or_else(|| format!("reconcile-{id}")),
+            settled_amount,
+            settlement_account_id,
+        };
+        let draw = draw_on_lending(&http, state, env_id, decision_id, &req).await;
+        let (draw_state, draw_posting_id) = match &draw {
+            DrawState::Posted(posting_id) => ("posted", *posting_id),
+            DrawState::Owed | DrawState::Unconfirmed => ("owed", None),
+        };
+        if draw_state == "posted" {
+            let mut tx = state.pool.begin().await.map_err(err_db)?;
+            set_tenant_context(&mut tx, env_id).await;
+            sqlx::query(
+                "UPDATE card_authorisations \
+                    SET draw_state = 'posted', draw_posting_id = $3, updated_at = now() \
+                  WHERE id = $1 AND env_id = $2",
+            )
+            .bind(id)
+            .bind(env_id)
+            .bind(draw_posting_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err_db)?;
+            tx.commit().await.map_err(err_db)?;
+            result.draws_posted += 1;
+        } else {
+            result.draws_failed += 1;
+        }
+    }
+    Ok(result)
+}
+
 /// The schedule types this service's own sweeps answer. The platform's
 /// Cron names the sweep it is firing in `schedule_type`.
 const SWEEP_AUTHORISATION_EXPIRY: &str = "authorisation_expiry_check";
@@ -1581,8 +1812,18 @@ pub async fn internal_schedule_run(
     let schedule_type = req.schedule_type.as_deref().unwrap_or_default();
     let result = match schedule_type {
         SWEEP_AUTHORISATION_EXPIRY => {
-            serde_json::to_value(expire_unpresented(&state, env_id).await?)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            // The expiry sweep and the reconciliation run on the same
+            // schedule: the expiry releases the holds no presentment
+            // claimed, then reconciliation completes what the hot path left
+            // for a later pass (an unsynced hold, an owed draw). One fire,
+            // two bounded passes, both idempotent.
+            let expiry = expire_unpresented(&state, env_id).await?;
+            let reconcile = reconcile_unsynced(&state, env_id).await?;
+            serde_json::to_value(serde_json::json!({
+                "expiry": expiry,
+                "reconcile": reconcile,
+            }))
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         }
         other => {
             return Err((

@@ -285,6 +285,34 @@ scopes the debit path needs: `bank8:ledger:holds:read` (availability)
 and `bank8:ledger:postings:write` (the debit posting), in addition to
 `bank8:ledger:holds:write` for the credit hold.
 
+**Reconciliation: the unsynced hold and the owed draw.** The switch
+answers the network inside a deadline, so two things are left for a
+later pass rather than failing the answer. An approval whose hold the
+credit engine was never told about (the hold exists, the approval
+stands, the engine's decision still carries no `hold_id`) is recorded
+with `hold_synced = false`. A capture whose draw the engine never made
+(the reservation is settled, the draw is owed) is recorded with
+`draw_state = 'owed'`. The reconciliation sweep finds both by that
+recorded state and completes each through the credit engine's own
+idempotent endpoints: `POST /v1/authorisations/{id}/hold` to record the
+hold and `POST /v1/authorisations/{id}/capture` to draw the decision.
+Rules:
+
+1. **It is bounded.** Each pass reads at most 200 unsynced holds and
+   200 owed draws; a backlog drains across fires.
+2. **It completes, it never moves money itself.** Every item goes
+   through the engine's hold or capture endpoint and never posts to the
+   ledger, never takes the debit path.
+3. **It re-sends safely.** Both endpoints are idempotent per decision,
+   so a sweep that runs twice, or a retry that races the engine's own
+   retry, converges rather than duplicating. A 409 from the hold
+   endpoint saying the decision already carries a hold counts as synced.
+4. **What fails stays for the next pass.** An item the engine did not
+   confirm keeps its state and is counted as failed; nothing is guessed.
+5. **It runs on the presentment-expiry schedule.** One fire of
+   `authorisation_expiry_check` runs the expiry sweep and then the
+   reconciliation sweep; both are idempotent.
+
 **The debit rail simulator** (`debit_rail_simulator`). The same scheme
 rail the credit card uses, played by a pure script over the ISO 8583
 codec (`iso8583_wire`). A debit purchase is a `0100` carrying the debit
@@ -345,7 +373,10 @@ platform's Cron posts a fire to `{internalPath}/schedules/run` with
 `schedule_type` in the body. The service serves that contract at
 `POST /v1/internal/schedules/run`: it dispatches on `schedule_type` to
 the service's own sweeps, and answers a type it does not know with a
-clear refusal instead of running the wrong one.
+clear refusal instead of running the wrong one. The
+`authorisation_expiry_check` fire runs two bounded passes in one go:
+the presentment-expiry sweep and the reconciliation sweep, both
+idempotent, and answers both results.
 
 ## 3. Data Model
 
@@ -358,8 +389,9 @@ same schema. Complete inventory by family:
 |---|---|
 | Instructions | `instructions` (state machine, idempotency_key, input/output JSONB, step_results), `instruction_batches`, `instruction_files`, `instruction_file_specifications` + `_versions` |
 | Payments | `payments` (scheme result records) |
-| Logics | `logics`, `logic_versions` (WASM migration path) |card_authorisations` (the authorization switch's record), `
+| Logics | `logics`, `logic_versions` (WASM migration path) |
 | Routing | `payment_instruments`, `account_links`, `rule_instruments`, `on_us_routes` |
+| Authorisations | `card_authorisations` (the authorization switch's record: outcome, decision, hold, `hold_synced`, `draw_state`, `draw_posting_id`, `settlement_account_id`, capture) |
 | Cards | `cardholders` (holder-scoped), `cards` (LVT/ATC accumulators), `card_products`, `card_product_account_ranges`, `card_tokens`, `card_sessions`, `card_orders`, `card_order_batches`, `threeds_records`, `sandbox_simulations` |
 | Mandates | `mandates` (amount_limit), `payees` |
 | Rules | `rules`, `rule_versions`, `rule_sets`, `rule_set_versions`, `rule_set_rules` |

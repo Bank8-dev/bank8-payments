@@ -123,6 +123,7 @@ vertical. It delivers:
 | Authorization switch | An inbound authorization is answered by composing three services: the card's own state gates first, the credit decision comes from Bank8:Lending, and the reservation is a Bank8:Ledger hold. A slow answer declines; an approval is returned only after the hold is confirmed; a repeated reference returns the first answer |
 | Debit rail (Earn, Business Earn) | A debit card spends the customer's own account and approves on the spot: no credit decision and no hold against a line. The account's availability is read from the ledger first, the purchase is posted before it is approved, and a debit that did not post declines (`debit_not_posted`). A repeated reference posts once |
 | Capture and presentment | An approved authorization is a reservation, not a sale. When the acquirer presents it, the reservation is settled at the settled amount: the excess returns to the limit, a presentment of more than was approved is refused, and an approved authorization that is never presented expires and releases its hold |
+| Reconciliation | Two things the switch leaves for a later pass are completed on the presentment-expiry schedule: an approval whose hold the credit engine was never told about is recorded through the engine's idempotent hold endpoint, and a settled capture whose draw the engine never made is drawn through its idempotent capture endpoint. The sweep is bounded, completes rather than moves money itself, and what fails stays for the next fire |
 
 ### 3.4 Mandates & payees
 

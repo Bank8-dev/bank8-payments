@@ -1114,11 +1114,45 @@ CREATE TABLE IF NOT EXISTS payments.card_authorisations (
     captured_amount     NUMERIC(28,10) NOT NULL DEFAULT 0 CHECK (captured_amount >= 0),
     captured_at         TIMESTAMPTZ,
     hold_released_at    TIMESTAMPTZ,
+    -- Whether the credit engine has been told which hold reserved this
+    -- approval. False marks a reference the reconciliation sweep must sync
+    -- (BRD-15): the approval stands on its hold, and the sweep tells the
+    -- engine through its idempotent `POST /v1/authorisations/{id}/hold`.
+    hold_synced         BOOLEAN NOT NULL DEFAULT true,
+    -- The draw behind a captured authorization: NULL (no draw), 'owed'
+    -- (the reservation is settled, the draw is not yet made) or 'posted'
+    -- (the engine drew it; draw_posting_id names the ledger posting). The
+    -- reconciliation sweep retries every 'owed' draw through the engine's
+    -- idempotent capture endpoint, so a later pass converges rather than
+    -- drawing twice.
+    draw_state          TEXT NOT NULL DEFAULT 'none'
+                        CHECK (draw_state IN ('none', 'owed', 'posted')),
+    draw_posting_id     UUID,
+    -- The capture's settlement account, kept so the reconciliation sweep can
+    -- retry an owed draw without the original presentment at hand.
+    settlement_account_id UUID,
     latency_ms          INT NOT NULL DEFAULT 0,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (env_id, external_ref)
 );
+-- Schema evolution: an already-provisioned database gains the reconciliation
+-- columns idempotently beside the CREATE above.
+ALTER TABLE payments.card_authorisations
+    ADD COLUMN IF NOT EXISTS hold_synced BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE payments.card_authorisations
+    ADD COLUMN IF NOT EXISTS draw_state TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE payments.card_authorisations
+    ADD COLUMN IF NOT EXISTS draw_posting_id UUID;
+ALTER TABLE payments.card_authorisations
+    ADD COLUMN IF NOT EXISTS settlement_account_id UUID;
+-- The reconciliation sweep finds unsynced approvals and owed draws by index.
+CREATE INDEX IF NOT EXISTS idx_payments_card_authorisations_hold_unsynced
+    ON payments.card_authorisations (env_id, created_at)
+    WHERE outcome = 'approved' AND hold_synced = false;
+CREATE INDEX IF NOT EXISTS idx_payments_card_authorisations_draw_owed
+    ON payments.card_authorisations (env_id, created_at)
+    WHERE draw_state = 'owed';
 CREATE INDEX IF NOT EXISTS idx_payments_card_authorisations_card
     ON payments.card_authorisations (card_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_card_authorisations_capture
