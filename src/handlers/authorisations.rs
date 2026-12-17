@@ -165,6 +165,187 @@ async fn parse_hold(resp: reqwest::Response) -> Result<Result<Uuid, HoldError>, 
     }
 }
 
+// ── The debit path ─────────────────────────────────────────────────────────
+
+/// The debit path for a debit card (Earn and Business Earn): debit the
+/// customer's own account and approve on the spot. It never asks the credit
+/// engine and never places a hold against a line.
+///
+/// The two rules live in `authorisation_switch` (`debit_verdict`): the
+/// account must cover the amount, and the debit is the full purchase (no
+/// partial). The checks here are the I/O around that rule: read the
+/// account's availability from the ledger, post the debit on the spot, and
+/// approve only once the posting is confirmed. A debit that did not post is
+/// a decline, never an approval.
+async fn debit_purchase(
+    state: &AppState,
+    env_id: Uuid,
+    req: &AuthorisationRequest,
+    card: &CardFacts,
+    deadline: &switch::Deadline,
+    decline: &impl Fn(DeclineReason) -> AuthorisationAnswer,
+) -> Result<Outcome, (StatusCode, String)> {
+    // A debit needs somewhere to pay the merchant: the acquirer's settlement
+    // account. Without one the purchase cannot settle, so it declines before
+    // the ledger is asked.
+    let Some(settlement_account) = req.settlement_account_id else {
+        return Ok(Outcome::Recorded {
+            answer: decline(DeclineReason::InvalidRequest),
+            card: card.clone(),
+        });
+    };
+    let Some(http) = state.config.switch_http.clone() else {
+        return Ok(Outcome::Recorded {
+            answer: decline(DeclineReason::DebitNotPosted),
+            card: card.clone(),
+        });
+    };
+
+    // Rule: the account must hold the money before the debit posts. Read the
+    // ledger's own availability (balance less active holds), never a local
+    // figure. A ledger that cannot answer declines: a debit approved on a
+    // guess is money that does not exist.
+    let available = match deadline.remaining() {
+        Some(budget) => {
+            match ask_availability(&http, state, env_id, req.account_id, req, budget).await {
+                Some(Ok(b)) => b,
+                // The ledger's own insufficient-funds verdict, or any refusal,
+                // declines the debit.
+                Some(Err(_)) | None => {
+                    return Ok(Outcome::Recorded {
+                        answer: decline(DeclineReason::DebitNotPosted),
+                        card: card.clone(),
+                    })
+                }
+            }
+        }
+        None => {
+            return Ok(Outcome::Recorded {
+                answer: decline(DeclineReason::DebitNotPosted),
+                card: card.clone(),
+            })
+        }
+    };
+    if let Err(reason) = switch::debit_verdict(req.amount, available) {
+        return Ok(Outcome::Recorded {
+            answer: decline(reason),
+            card: card.clone(),
+        });
+    }
+
+    // Post the debit: the customer's own account is debited, the merchant's
+    // settlement account is credited, in one posting. The batch id and
+    // idempotency key are derived from the network reference, so a retried
+    // ask finds the posting already made rather than debiting twice.
+    let posted = match deadline.remaining() {
+        Some(budget) => post_debit(&http, state, env_id, req, settlement_account, budget).await,
+        None => false,
+    };
+    if !posted {
+        return Ok(Outcome::Recorded {
+            answer: decline(DeclineReason::DebitNotPosted),
+            card: card.clone(),
+        });
+    }
+
+    // The debit posted: approved, with no credit decision and no hold.
+    Ok(Outcome::Recorded {
+        answer: AuthorisationAnswer {
+            id: Uuid::nil(),
+            external_ref: req.external_ref.trim().to_string(),
+            card_id: req.card_id,
+            outcome: "approved".into(),
+            response_code: switch::response_code::APPROVED.into(),
+            decline_reason: None,
+            amount: req.amount,
+            approved_amount: req.amount,
+            denomination: req.denomination.clone(),
+            decision_id: None,
+            certificate_id: None,
+            hold_id: None,
+            latency_ms: 0,
+            hold_synced: Some(false),
+        },
+        card: card.clone(),
+    })
+}
+
+/// Read the ledger's availability for the customer's own account.
+async fn ask_availability(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    account_id: Uuid,
+    req: &AuthorisationRequest,
+    budget: Duration,
+) -> Option<Result<Decimal, String>> {
+    let url = format!(
+        "{}/v1/accounts/{}/availability?denomination={}",
+        state.config.ledger_url.trim_end_matches('/'),
+        account_id,
+        req.denomination
+    );
+    let request = http.get(&url);
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    match tokio::time::timeout(budget, request.send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => {
+            let v: serde_json::Value = resp.json().await.unwrap_or_default();
+            let available = v.get("available").and_then(|s| {
+                s.as_str()
+                    .and_then(|s| s.parse::<Decimal>().ok())
+                    .or_else(|| s.as_f64().and_then(|f| Decimal::try_from(f).ok()))
+            });
+            match available {
+                Some(a) => Some(Ok(a)),
+                None => Some(Err("ledger answer carried no availability".into())),
+            }
+        }
+        Ok(Ok(resp)) => Some(Err(format!(
+            "ledger refused availability: {}",
+            resp.status()
+        ))),
+        Ok(Err(e)) => Some(Err(format!("ledger unreachable: {e}"))),
+        Err(_elapsed) => None,
+    }
+}
+
+/// Post the debit on the spot: debit the customer's account, credit the
+/// acquirer's settlement account. Returns whether the ledger confirmed the
+/// posting.
+async fn post_debit(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    req: &AuthorisationRequest,
+    settlement_account: Uuid,
+    budget: Duration,
+) -> bool {
+    let url = format!(
+        "{}/v1/postings",
+        state.config.ledger_url.trim_end_matches('/')
+    );
+    let reference = req.external_ref.trim();
+    let body = serde_json::json!({
+        "batch_id": format!("payments-debit-{reference}"),
+        "idempotency_key": format!("card-debit:{reference}"),
+        "dry_run": false,
+        "instructions": [{
+            "instruction_type": "WITHDRAWAL",
+            "debit_account": req.account_id,
+            "credit_account": settlement_account,
+            "amount": req.amount.to_string(),
+            "denomination": req.denomination,
+            "description": req.merchant.as_deref().unwrap_or("card purchase"),
+        }],
+    });
+    let request = http.post(&url).json(&body);
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    match tokio::time::timeout(budget, request.send()).await {
+        Ok(Ok(resp)) => resp.status().is_success() || resp.status() == StatusCode::CONFLICT,
+        Ok(Err(_)) | Err(_) => false,
+    }
+}
+
 // ── Reads ──────────────────────────────────────────────────────────────────
 
 const ANSWER_COLUMNS: &str = "id, external_ref, card_id, outcome, response_code, decline_reason, \
@@ -215,15 +396,21 @@ async fn load_card(
     conn: &mut sqlx::PgConnection,
     card_id: Uuid,
 ) -> Result<Option<CardFacts>, (StatusCode, String)> {
-    let row = sqlx::query("SELECT id, cardholder_id, status FROM cards WHERE id = $1")
-        .bind(card_id)
-        .fetch_optional(conn)
-        .await
-        .map_err(err_db)?;
+    let row = sqlx::query(
+        r#"SELECT c.id, c.cardholder_id, c.status, cp.type AS product_type
+             FROM cards c
+             LEFT JOIN card_products cp ON cp.id = c.card_product_id
+            WHERE c.id = $1"#,
+    )
+    .bind(card_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(err_db)?;
     Ok(row.as_ref().map(|r| CardFacts {
         card_id: r.get("id"),
         cardholder_id: r.get("cardholder_id"),
         status: r.get("status"),
+        product_type: r.get("product_type"),
     }))
 }
 
@@ -267,6 +454,7 @@ async fn run(
                 card_id: recorded_card,
                 cardholder_id: Uuid::nil(),
                 status: String::new(),
+                product_type: None,
             },
         });
     }
@@ -293,6 +481,13 @@ async fn run(
     // a scarce resource and the calls are bounded by the deadline, not by
     // the database.
     tx.commit().await.map_err(err_db)?;
+
+    // A debit card takes the debit path (DESIGN.md "The debit rail"): it
+    // debits the customer's own account and approves on the spot. It never
+    // asks the credit engine and never places a hold against a line.
+    if switch::is_debit_product(card.product_type.as_deref()) {
+        return debit_purchase(state, env_id, req, &card, deadline, &decline).await;
+    }
 
     let Some(http) = state.config.switch_http.clone() else {
         return Ok(Outcome::Recorded {

@@ -258,6 +258,42 @@ the money movement through lending - is the credit engine's step
 and names the decision, and lending turns the settled decision into a
 posting. Nothing in payments moves money.
 
+**The debit rail** (Earn and Business Earn). A card whose product kind
+(`card_products.type`) is `debit` takes the debit path instead of the
+credit path. The rules live in `authorisation_switch` as pure functions
+(`is_debit_product`, `debit_verdict`) and the switch's `debit_purchase`
+branch applies them:
+
+1. **A debit debits the customer's own account and approves on the
+   spot.** It never asks the credit engine, never places a hold against
+   a line, and carries no `decision_id`, `certificate_id` or `hold_id`.
+2. **The account must cover the amount.** The switch reads the ledger's
+   own availability (`GET /v1/accounts/{id}/availability`) and approves
+   only when `available >= amount`. An underfunded debit declines with
+   `insufficient_funds` (`51`); there is no overdraft and no partial.
+3. **The debit posts before the approval is assembled.** The switch
+   posts one `WITHDRAWAL` from the customer's account to the acquirer's
+   settlement account (`POST /v1/postings`). A debit that did not post
+   records `debit_not_posted` (`91`), never an approval.
+4. **A repeated reference posts once.** The posting's `batch_id` and
+   `idempotency_key` are derived from the network reference.
+5. **A debit card has no credit line.** `line_id` is optional on the
+   request; the debit path ignores it.
+
+The switch workload (`bank8-payments-switch`) holds the two ledger
+scopes the debit path needs: `bank8:ledger:holds:read` (availability)
+and `bank8:ledger:postings:write` (the debit posting), in addition to
+`bank8:ledger:holds:write` for the credit hold.
+
+**The debit rail simulator** (`debit_rail_simulator`). The same scheme
+rail the credit card uses, played by a pure script over the ISO 8583
+codec (`iso8583_wire`). A debit purchase is a `0100` carrying the debit
+processing code (`002000`) in element 3, distinct from the credit
+card's purchase code; the scenes are approve, decline for insufficient
+funds, decline for a frozen card and a slow response. It is marked
+`SIMULATED` and sits under the exposure guard like the ISO 8583
+simulator.
+
 **The ISO 8583 authorization simulator.** The simulator plays the card
 network: it is the outside party that asks the switch for a decision,
 so the authorization path can be exercised without a real one. It lives

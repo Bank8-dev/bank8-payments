@@ -141,6 +141,11 @@ const M2M_GRANTS: &[M2mGrant] = &[
         scopes: &[
             "bank8:lending:credit:decisions:write",
             "bank8:ledger:holds:write",
+            // The debit path: a debit card reads the customer's account
+            // availability and posts the debit on the spot. It never asks
+            // the credit engine and never holds a line.
+            "bank8:ledger:holds:read",
+            "bank8:ledger:postings:write",
         ],
     },
 ];
@@ -547,15 +552,13 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
         // credit-transfer run and the stale-instruction cleanup - have no
         // sweep in this service yet, so they are absent until one exists.
         // The one that is real: the authorisation expiry sweep, every minute.
-        schedules: &[
-            ScheduleDecl {
-                schedule_type: "authorisation_expiry_check",
-                cron_expression: "* * * * *",
-                timezone: "UTC",
-                target_config: r#"{"internalPath": "/v1/internal"}"#,
-                max_retries: 3,
-            },
-        ],
+        schedules: &[ScheduleDecl {
+            schedule_type: "authorisation_expiry_check",
+            cron_expression: "* * * * *",
+            timezone: "UTC",
+            target_config: r#"{"internalPath": "/v1/internal"}"#,
+            max_retries: 3,
+        }],
         admin_ui: Some(AdminUi {
             label: "Payments",
             icon: "0xe482",

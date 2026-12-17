@@ -53,7 +53,7 @@ vertical. It delivers:
 | 20 | Membership directories | Membership directory versions and record search |
 | 21 | Calendars | Business-day definitions and calendars for payment timing |
 | 22 | Recurring payments | Scheduled payments with occurrence generation and sandbox fast-forward |
-| 23 | Sandbox | Simulators: cards, the ISO 8583 card authorization simulator (which plays a scripted authorization over the wire format a network uses, against the switch), credit transfers, FedNow, SWIFT AGI, instruction resume, scheduled-payment fast-forward |
+| 23 | Sandbox | Simulators: cards, the ISO 8583 card authorization simulator (which plays a scripted authorization over the wire format a network uses, against the switch), the debit rail simulator (a debit purchase on the same scheme rail, with the debit processing code), credit transfers, FedNow, SWIFT AGI, instruction resume, scheduled-payment fast-forward |
 | 24 | Self-describing ops | Allowed-endpoints, roles, users, audit, metrics (Prometheus + OpenMetrics) |
 | 25 | Admin console | Remote admin pages over the payments data plane (accounts → cards → instructions → rules) |
 | 26 | Domain events | 25 resource types × lifecycle operations (`created`/`updated` + specific flows) on the `bank8:payments:*` family |
@@ -121,6 +121,7 @@ vertical. It delivers:
 | Profiles | Each card binds a card profile; products carry issuing plans (`card_profile_id`, `bin_prefix`, `default_expiry_months`) and expiry plans (`expiry_months`, `expiry_policy`, `auto_renewal`) |
 | Cardholder protection | Cardholder data is holder-scoped: only the holder (or authorized staff) sees it |
 | Authorization switch | An inbound authorization is answered by composing three services: the card's own state gates first, the credit decision comes from Bank8:Lending, and the reservation is a Bank8:Ledger hold. A slow answer declines; an approval is returned only after the hold is confirmed; a repeated reference returns the first answer |
+| Debit rail (Earn, Business Earn) | A debit card spends the customer's own account and approves on the spot: no credit decision and no hold against a line. The account's availability is read from the ledger first, the purchase is posted before it is approved, and a debit that did not post declines (`debit_not_posted`). A repeated reference posts once |
 | Capture and presentment | An approved authorization is a reservation, not a sale. When the acquirer presents it, the reservation is settled at the settled amount: the excess returns to the limit, a presentment of more than was approved is refused, and an approved authorization that is never presented expires and releases its hold |
 
 ### 3.4 Mandates & payees

@@ -54,6 +54,8 @@ mod worker;
 #[allow(dead_code)]
 mod admin_ui;
 #[allow(dead_code)]
+mod debit_rail_simulator;
+#[allow(dead_code)]
 mod host_functions;
 #[allow(dead_code)]
 mod idempotency;

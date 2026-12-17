@@ -19,6 +19,7 @@ pub mod config_packs;
 pub mod core_forward;
 pub mod cores;
 pub mod dashboards;
+pub mod debit_rail_simulator;
 pub mod event_streaming;
 pub mod file_processing;
 pub mod handlers;

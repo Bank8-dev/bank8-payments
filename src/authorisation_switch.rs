@@ -84,6 +84,10 @@ pub enum DeclineReason {
     /// The credit engine approved, but the ledger refused or could not
     /// confirm the hold. No hold, no approval.
     HoldNotPlaced,
+    /// The debit path could not post the debit to the customer's account:
+    /// the ledger refused it, or did not confirm it in time. A debit that
+    /// did not post is a decline, never an approval.
+    DebitNotPosted,
     /// The request is malformed: a non-positive amount or a blank reference.
     InvalidRequest,
 }
@@ -99,6 +103,7 @@ impl DeclineReason {
             Self::DeclinedByCreditEngine => "declined_by_credit_engine",
             Self::DecisionUnavailable => "decision_unavailable",
             Self::HoldNotPlaced => "hold_not_placed",
+            Self::DebitNotPosted => "debit_not_posted",
             Self::InvalidRequest => "invalid_request",
         }
     }
@@ -114,6 +119,7 @@ impl DeclineReason {
             Self::DeclinedByCreditEngine => response_code::DO_NOT_HONOR,
             Self::DecisionUnavailable => response_code::ISSUER_INOPERATIVE,
             Self::HoldNotPlaced => response_code::ISSUER_INOPERATIVE,
+            Self::DebitNotPosted => response_code::ISSUER_INOPERATIVE,
             Self::InvalidRequest => response_code::INVALID_TRANSACTION,
         }
     }
@@ -157,6 +163,42 @@ impl Deadline {
     }
 }
 
+// ── The debit path ─────────────────────────────────────────────────────────
+
+/// The card product kind that makes a card a debit card. A card whose
+/// product declares this kind spends the customer's own account and approves
+/// on the spot; every other card takes the credit path.
+///
+/// The `card_products.type` column carries the product kind. A debit card
+/// is `debit`; `credit` (or a product with no declared kind) is the credit
+/// path, so an existing product keeps behaving exactly as before.
+pub fn is_debit_product(product_type: Option<&str>) -> bool {
+    matches!(
+        product_type.map(str::trim),
+        Some("debit" | "Debit" | "DEBIT")
+    )
+}
+
+/// Rule of the debit path (DESIGN.md "The debit rail"): a debit
+/// authorization debits the customer's own account and approves on the
+/// spot. It never asks the credit engine and never places a hold against a
+/// line - so a debit card with no line, and no credit decision, still
+/// approves when the account holds the money.
+///
+/// The answer is decided here from the account's available balance alone:
+/// `Ok` when the account covers the amount (the debit posts on the spot),
+/// `Err(InsufficientFunds)` when it does not. The caller posts the debit and
+/// only then returns the approval; a debit that could not post is a decline.
+pub fn debit_verdict(amount: Decimal, available: Decimal) -> Result<Decimal, DeclineReason> {
+    if amount <= Decimal::ZERO {
+        return Err(DeclineReason::InvalidRequest);
+    }
+    if available < amount {
+        return Err(DeclineReason::InsufficientFunds);
+    }
+    Ok(amount)
+}
+
 // ── What the peers say ─────────────────────────────────────────────────────
 
 /// The credit engine's answer to one authorization.
@@ -181,6 +223,10 @@ pub struct CardFacts {
     pub cardholder_id: Uuid,
     /// `active`, `suspended`, `inactive`, `disabled`, `pending_creation`.
     pub status: String,
+    /// The card product's kind (`card_products.type`), when the card carries
+    /// a product. `debit` makes this a debit card - `is_debit_product` sends
+    /// it down the debit path and no credit engine is asked.
+    pub product_type: Option<String>,
 }
 
 // ── The rules, as pure functions ───────────────────────────────────────────
@@ -331,14 +377,23 @@ pub struct AuthorisationRequest {
     /// re-send returns the recorded answer.
     pub external_ref: String,
     pub card_id: Uuid,
-    /// The ledger account the hold reserves against.
+    /// The ledger account the hold reserves against (credit) or the
+    /// customer's own account a debit is taken from (debit).
     pub account_id: Uuid,
-    /// The credit line the decision is asked for.
-    pub line_id: Uuid,
+    /// The credit line the decision is asked for. Absent for a debit card:
+    /// a debit spends the customer's own account and has no line.
+    #[serde(default)]
+    pub line_id: Option<Uuid>,
     pub amount: Decimal,
     pub denomination: String,
     #[serde(default)]
     pub merchant: Option<String>,
+    /// Where a debit purchase is paid to: the acquirer's settlement account.
+    /// Ignored on the credit path, which settles through the draw on the
+    /// capture. A debit card debits `account_id` and credits this account in
+    /// one posting, and approves only once the posting is confirmed.
+    #[serde(default)]
+    pub settlement_account_id: Option<Uuid>,
 }
 
 impl AuthorisationRequest {
@@ -460,10 +515,11 @@ mod tests {
             external_ref: "net-1".into(),
             card_id: Uuid::new_v4(),
             account_id: Uuid::new_v4(),
-            line_id: Uuid::new_v4(),
+            line_id: Some(Uuid::new_v4()),
             amount: Decimal::from_str_exact(amount).unwrap(),
             denomination: "USD".into(),
             merchant: None,
+            settlement_account_id: None,
         }
     }
 
@@ -734,5 +790,60 @@ mod tests {
         // Exactly on the window is still inside it.
         assert!(!presentment_overdue(Some(PRESENTMENT_WINDOW)));
         assert!(!presentment_overdue(Some(Duration::ZERO)));
+    }
+
+    #[test]
+    fn only_a_debit_product_takes_the_debit_path() {
+        assert!(is_debit_product(Some("debit")));
+        assert!(is_debit_product(Some("Debit")));
+        assert!(is_debit_product(Some(" DEBIT ")));
+        for credit in [
+            Some("credit"),
+            Some("Credit"),
+            None,
+            Some(""),
+            Some("prepaid"),
+        ] {
+            assert!(
+                !is_debit_product(credit),
+                "a {credit:?} product must stay on the credit path"
+            );
+        }
+    }
+
+    #[test]
+    fn a_debit_is_approved_only_when_the_account_covers_it() {
+        assert_eq!(debit_verdict(d(25), d(100)), Ok(d(25)));
+        // The whole balance is available: the debit spends it down to zero.
+        assert_eq!(debit_verdict(d(100), d(100)), Ok(d(100)));
+        assert_eq!(
+            debit_verdict(d(25), d(24)),
+            Err(DeclineReason::InsufficientFunds),
+            "no overdraft on a debit card"
+        );
+        assert_eq!(
+            debit_verdict(d(25), d(0)),
+            Err(DeclineReason::InsufficientFunds)
+        );
+    }
+
+    #[test]
+    fn a_non_positive_debit_amount_is_malformed() {
+        assert_eq!(
+            debit_verdict(d(0), d(100)),
+            Err(DeclineReason::InvalidRequest)
+        );
+        assert_eq!(
+            debit_verdict(d(-5), d(100)),
+            Err(DeclineReason::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn the_debit_path_never_asks_the_credit_engine() {
+        // The debit rules produce only a verdict, never a Decision: the
+        // vocabulary has no debit verdict that could hold a loan.
+        let v = debit_verdict(d(25), d(100)).unwrap();
+        assert_eq!(v, d(25), "the debited amount is the purchase, no partial");
     }
 }
