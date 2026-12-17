@@ -258,7 +258,7 @@ the money movement through lending - is the credit engine's step
 and names the decision, and lending turns the settled decision into a
 posting. Nothing in payments moves money.
 
-**The debit rail** (Earn and Business Earn). A card whose product kind
+**The debit rail.** A card whose product kind
 (`card_products.type`) is `debit` takes the debit path instead of the
 credit path. The rules live in `authorisation_switch` as pure functions
 (`is_debit_product`, `debit_verdict`) and the switch's `debit_purchase`

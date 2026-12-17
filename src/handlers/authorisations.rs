@@ -167,7 +167,7 @@ async fn parse_hold(resp: reqwest::Response) -> Result<Result<Uuid, HoldError>, 
 
 // ── The debit path ─────────────────────────────────────────────────────────
 
-/// The debit path for a debit card (Earn and Business Earn): debit the
+/// The debit path for a debit card: debit the
 /// customer's own account and approve on the spot. It never asks the credit
 /// engine and never places a hold against a line.
 ///

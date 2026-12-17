@@ -3,8 +3,8 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! The debit authorization path: what makes Earn and Business Earn a debit
-//! card rather than a credit card (DESIGN.md "The debit rail").
+//! The debit authorization path: what makes a debit card a debit card
+//! rather than a credit card (DESIGN.md "The debit rail").
 //!
 //! The rules are pure functions in `authorisation_switch`, proven here with
 //! no network behind them. The handler assertions read the source of the
