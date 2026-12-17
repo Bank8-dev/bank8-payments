@@ -222,7 +222,7 @@ const CARD_PAN_KEY_WORKLOAD: &str = "bank8_payments";
 /// Any other failure is a refusal: an unavailable key never falls back to a
 /// weaker one.
 pub async fn card_pan_key() -> Result<Vec<u8>, String> {
-    use sentin8::auth::secrets as secrets;
+    use sentin8_secrets_sdk::secrets;
 
     let base_url = secrets::secrets_base_url();
     match secrets::resolve_credential_as(CARD_PAN_KEY_SECRET, CARD_PAN_KEY_WORKLOAD, &base_url)
@@ -281,7 +281,9 @@ fn new_key_material() -> String {
 /// first-use waits until the first has finished, then finds the key already
 /// stored and resolves it instead of creating a new version.
 pub async fn take_card_key_lock(conn: &mut sqlx::PgConnection) -> Result<(), String> {
-    let env_tag: i64 = sqlx::query_scalar("SELECT hashtext(sentin8_current_env_id()::text)")
+    // `hashtext` returns INT4; the advisory lock takes INT8, so the cast is
+    // explicit rather than left to the driver.
+    let env_tag: i64 = sqlx::query_scalar("SELECT hashtext(sentin8_current_env_id()::text)::bigint")
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
