@@ -57,10 +57,10 @@ sha2 = "0.10"
 zeroize = "1"
 serde_yaml = "0.9"
 utoipa = { version = "5", features = ["chrono", "uuid", "decimal"] }
-sentin8-cron-sdk = { git = "https://github.com/Sentin8/sentin8-cron", tag = "cron-sdk-v1.0.4" }
-sentin8-flow-sdk = { git = "https://github.com/Sentin8/sentin8-flow", tag = "flow-sdk-v1.0.4" }
-sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "func-sdk-v1.0.5" }
-sentin8-secrets-sdk = { git = "https://github.com/Sentin8/sentin8-secrets", tag = "secrets-sdk-v1.0.1" }
+sentin8-cron-sdk = { git = "https://github.com/Sentin8/sentin8-cron", tag = "cron-sdk-v1.0.5" }
+sentin8-flow-sdk = { git = "https://github.com/Sentin8/sentin8-flow", tag = "flow-sdk-v1.0.5" }
+sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "func-sdk-v1.0.6" }
+sentin8-secrets-sdk = { git = "https://github.com/Sentin8/sentin8-secrets", tag = "secrets-sdk-v1.0.2" }
 
 [dev-dependencies]
 # Shared Sentin8:Policy contract - one copy instead of eight (TST-11).
@@ -68,4 +68,4 @@ sentin8-secrets-sdk = { git = "https://github.com/Sentin8/sentin8-secrets", tag 
 # Pinned by tag like every other shared SDK, NOT by path: CI checks out one
 # repository, so a path dependency into a sibling directory cannot resolve and
 # the build gate fails before a single test runs.
-bank8-policy-harness = { git = "https://github.com/Bank8-dev/bank8-policy-harness", tag = "harness-v1.0.2" }
+bank8-policy-harness = { git = "https://github.com/Bank8-dev/bank8-policy-harness", tag = "harness-v1.0.3" }
