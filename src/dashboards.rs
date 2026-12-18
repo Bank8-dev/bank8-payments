@@ -568,7 +568,7 @@ pub async fn create_dashboard(
     headers: HeaderMap,
     Json(req): Json<CreateDashboardRequest>,
 ) -> Result<Json<DashboardResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Dashboards)?;
     crate::policy::require(
         &state.policy,
@@ -610,7 +610,7 @@ pub async fn list_dashboards(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<DashboardResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Dashboards)?;
     crate::policy::require(
         &state.policy,
@@ -647,7 +647,7 @@ pub async fn get_dashboard(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<DashboardResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Dashboards)?;
     crate::policy::require(
         &state.policy,
@@ -685,7 +685,7 @@ pub async fn create_dashboard_version(
     Path(dashboard_id): Path<Uuid>,
     Json(req): Json<CreateDashboardVersionRequest>,
 ) -> Result<Json<DashboardVersionResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Dashboards)?;
     crate::policy::require(
         &state.policy,
@@ -742,7 +742,7 @@ pub async fn publish_dashboard(
     headers: HeaderMap,
     Path(dashboard_id): Path<Uuid>,
 ) -> Result<Json<DashboardVersionResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Dashboards)?;
     crate::policy::require(
         &state.policy,

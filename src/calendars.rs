@@ -411,7 +411,7 @@ pub async fn create_calendar(
     headers: HeaderMap,
     Json(req): Json<CreateCalendarRequest>,
 ) -> Result<Json<CalendarResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Calendars)?;
     crate::policy::require(
         &state.policy,
@@ -460,7 +460,7 @@ pub async fn list_calendars(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<CalendarResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Calendars)?;
     crate::policy::require(
         &state.policy,
@@ -497,7 +497,7 @@ pub async fn create_business_day_definition(
     headers: HeaderMap,
     Json(req): Json<CreateBusinessDayDefinitionRequest>,
 ) -> Result<Json<BusinessDayDefinitionResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Calendars)?;
     crate::policy::require(
         &state.policy,
@@ -543,7 +543,7 @@ pub async fn list_business_day_definitions(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<BusinessDayDefinitionResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Calendars)?;
     crate::policy::require(
         &state.policy,

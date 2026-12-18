@@ -32,7 +32,7 @@ async fn require_admin_reader(
     // admin data reads evaluate the read action; the scope-mirror set
     // permits it per-scope, and the read scopes above all mirror as
     // permits for `bank8:payments:payments:read`-style read actions.
-    let a = crate::auth::verify_token(&state.config, headers).await?;
+    let a = crate::auth::verify(&state.workload_registry, &state.config, headers).await?;
     crate::policy::require(
         &state.policy,
         &a,

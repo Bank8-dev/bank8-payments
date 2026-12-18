@@ -94,3 +94,60 @@ fn the_workload_registry_is_boot_loaded_on_the_service_state() {
         "AppState carries the workload registry"
     );
 }
+
+#[test]
+fn a_workload_caller_is_not_a_customer_holder() {
+    // TST-8: the ledger's `is_holder` rule (`!holder:view-all`) classified a
+    // map-resolved workload certificate as a customer holder, and a holder
+    // with no acting user id answered not-found on every service read. A
+    // workload (m2m) caller is never a customer holder.
+    let text = src("src/handlers.rs");
+    let start = text
+        .find("async fn resolve_caller_customer_id(")
+        .expect("the customer resolver");
+    let rest = &text[start..];
+    let end = rest
+        .find("fn cardholders_env_wide")
+        .expect("the env-wide helper");
+    let body = &rest[..end];
+    assert!(
+        body.contains("token_tp == \"m2m\""),
+        "a workload caller is never resolved as a customer holder"
+    );
+    let env = &rest[end..];
+    let env_end = env
+        .find("/// Whether the caller may see ALL cards")
+        .unwrap_or(env.len());
+    assert!(
+        env[..env_end].contains("token_tp == \"m2m\""),
+        "a workload caller sees the environment, not another customer's records"
+    );
+}
+
+#[test]
+fn every_payments_handler_route_accepts_the_workload_certificate() {
+    // TST-8: every route the service caller reaches uses the dual `verify`,
+    // never a bearer-only check. The switch posts with a workload certificate
+    // and no bearer token.
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().map(|n| n == "auth.rs").unwrap_or(false) {
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for (i, line) in text.lines().enumerate() {
+            if line.contains("verify_token(") && !line.contains("fn verify_token") {
+                offenders.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "bearer-only call sites remain: {}",
+        offenders.join("; ")
+    );
+}

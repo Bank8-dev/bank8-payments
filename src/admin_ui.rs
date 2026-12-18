@@ -35,7 +35,7 @@ pub async fn get_admin_ui(
     headers: HeaderMap,
     Path(page): Path<String>,
 ) -> Result<Json<AdminUiResponse>, (axum::http::StatusCode, String)> {
-    let _a = crate::auth::verify_token(&state.config, &headers).await?;
+    let _a = crate::auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &_a,

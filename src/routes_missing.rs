@@ -59,7 +59,7 @@ pub async fn activate_card(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CardLifecycleAck>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Cards)?;
     crate::policy::require(
         &state.policy,
@@ -114,7 +114,7 @@ pub async fn freeze_card(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CardLifecycleAck>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Cards)?;
     crate::policy::require(
         &state.policy,
@@ -166,7 +166,7 @@ pub async fn unfreeze_card(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<CardLifecycleAck>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Cards)?;
     crate::policy::require(
         &state.policy,
@@ -225,7 +225,7 @@ pub async fn replace_card(
     Path(id): Path<Uuid>,
     Json(req): Json<ReplaceCardRequest>,
 ) -> Result<Json<CardReplaceAck>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Cards)?;
     crate::policy::require(
         &state.policy,
@@ -284,7 +284,7 @@ pub async fn list_card_tokens(
     headers: HeaderMap,
     Query(q): Query<ListCardTokensQuery>,
 ) -> Result<Json<Vec<crate::cards::CardTokenResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Cards)?;
     crate::policy::require(
         &state.policy,
@@ -387,7 +387,7 @@ pub async fn get_3ds_records(
     headers: HeaderMap,
     Query(q): Query<Get3dsQuery>,
 ) -> Result<Json<Vec<ThreeDsRecordResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Cards)?;
     crate::policy::require(
         &state.policy,
@@ -444,7 +444,7 @@ pub async fn submit_file(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<FileSubmitAck>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Files)?;
     crate::policy::require(
         &state.policy,
@@ -512,7 +512,7 @@ pub async fn list_instruction_batches(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<InstructionBatchResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Files)?;
     crate::policy::require(
         &state.policy,
@@ -564,7 +564,7 @@ pub async fn get_logic(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<crate::handlers::LogicResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -640,7 +640,7 @@ pub async fn list_tasks(
     headers: HeaderMap,
     Query(q): Query<ListTasksQuery>,
 ) -> Result<Json<Vec<TaskResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Tasks)?;
     crate::policy::require(
         &state.policy,
@@ -679,7 +679,7 @@ pub async fn get_task(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<TaskResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Tasks)?;
     crate::policy::require(
         &state.policy,
@@ -722,7 +722,7 @@ pub async fn claim_task(
     Path(id): Path<Uuid>,
     Json(req): Json<ClaimTaskRequest>,
 ) -> Result<Json<TaskResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Tasks)?;
     crate::policy::require(
         &state.policy,
@@ -768,7 +768,7 @@ pub async fn approve_task(
     Path(id): Path<Uuid>,
     Json(req): Json<ReviewTaskRequest>,
 ) -> Result<Json<TaskResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Tasks)?;
     crate::policy::require(
         &state.policy,
@@ -809,7 +809,7 @@ pub async fn reject_task(
     Path(id): Path<Uuid>,
     Json(req): Json<ReviewTaskRequest>,
 ) -> Result<Json<TaskResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Tasks)?;
     crate::policy::require(
         &state.policy,
@@ -874,7 +874,7 @@ pub async fn query_aggregations(
     headers: HeaderMap,
     Query(q): Query<AggregationQuery>,
 ) -> Result<Json<AggregationResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Dashboards)?;
     crate::policy::require(
         &state.policy,

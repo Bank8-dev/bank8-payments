@@ -173,7 +173,7 @@ pub async fn create_template(
     headers: HeaderMap,
     Json(req): Json<CreateTemplateRequest>,
 ) -> Result<Json<TemplateResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Templates)?;
     crate::policy::require(
         &state.policy,
@@ -216,7 +216,7 @@ pub async fn list_templates(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<TemplateResponse>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Templates)?;
     crate::policy::require(
         &state.policy,
@@ -253,7 +253,7 @@ pub async fn get_template(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<TemplateResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Templates)?;
     crate::policy::require(
         &state.policy,
@@ -291,7 +291,7 @@ pub async fn create_template_version(
     Path(template_id): Path<Uuid>,
     Json(req): Json<CreateTemplateVersionRequest>,
 ) -> Result<Json<TemplateVersionResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Templates)?;
     crate::policy::require(
         &state.policy,
@@ -350,7 +350,7 @@ pub async fn publish_template(
     headers: HeaderMap,
     Path(template_id): Path<Uuid>,
 ) -> Result<Json<TemplateVersionResponse>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     auth::require_feature(&state.config, crate::config::FeatureGate::Templates)?;
     crate::policy::require(
         &state.policy,

@@ -1127,7 +1127,7 @@ pub async fn authorise(
     Json(req): Json<AuthorisationRequest>,
 ) -> Result<Json<AuthorisationAnswer>, (StatusCode, String)> {
     let deadline = switch::Deadline::start(switch::AUTH_DEADLINE);
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1196,7 +1196,7 @@ pub async fn get_authorisation(
     headers: HeaderMap,
     Path(reference): Path<String>,
 ) -> Result<Json<AuthorisationAnswer>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1234,7 +1234,7 @@ pub async fn list_card_authorisations(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<AuthorisationAnswer>>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
@@ -1475,7 +1475,7 @@ pub async fn capture(
     Path(reference): Path<String>,
     Json(req): Json<CaptureRequest>,
 ) -> Result<Json<CaptureAnswer>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,
