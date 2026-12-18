@@ -144,6 +144,9 @@ pub struct PaymentsConfig {
     /// (design §10). The default schedules are declarative now: the
     /// registration's `schedules` section provisions them at enroll time.
     pub sentin8_cron_url: String,
+    /// Sentin8:Post base URL - the customer notices (BRD-13) land in the same
+    /// messages inbox the app reads. Derived from the deployment domain.
+    pub sentin8_post_url: String,
     /// Dev-only override token for Cron; production sources the token from
     /// the DCR-registered `payments` workload (mirrors `func_token`).
     pub sentin8_cron_token: String,
@@ -214,6 +217,8 @@ impl PaymentsConfig {
                 .unwrap_or_else(|_| "payments-dev".into()),
             sentin8_cron_url: env::var("SENTIN8_CRON_URL")
                 .unwrap_or_else(|_| cfg.sentin8_cron_url()),
+            sentin8_post_url: env::var("SENTIN8_POST_URL")
+                .unwrap_or_else(|_| cfg.sentin8_post_url()),
             sentin8_cron_token: env::var("SENTIN8_CRON_TOKEN")
                 .unwrap_or_else(|_| "payments-dev".into()),
             ledger_url: env::var("BANK8_LEDGER_URL")

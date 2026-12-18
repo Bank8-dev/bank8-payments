@@ -35,6 +35,7 @@ pub mod mandates;
 pub mod manual_decisions;
 pub mod mdes;
 pub mod membership_dirs;
+pub mod notices;
 pub mod openapi;
 
 // The utoipa dump for registration::print - mirrored from main.rs; the

@@ -423,6 +423,40 @@ authenticates through the bearer-first certificate fallback
 (`auth::verify`) and the `sentin8:cron` workload is granted the
 `bank8:payments:instructions:write` scope the route checks.
 
+**Customer notices** (`notices`). The customer is told, in plain words,
+about each decision and each capture, through the messages page they
+already have: the notice is a Sentin8:Post message addressed to the
+customer's auth user, so it lands in the same inbox the app reads
+(`GET /proxy/post/v1/messages?mine=true`). Nothing here is a second
+inbox.
+
+The recipient is resolved from the card's holder (`cardholders`) to the
+customer (`ledger.customers`, the service's one declared cross-schema
+read), then addressed by auth user id or email. The read runs under the
+service's own context (`m2m` with `holder:view-all`): the notice is
+addressed by the platform, so it finds the holder whatever card or
+network raised the decision.
+
+The switch workload presents its certificate to Post
+(`sentin8:post:write`, the same token-free identity every other outbound
+call on this path uses), and the body carries the env. The notice rides
+a bounded call with the switch's budget and is never fatal: the
+decision or the capture is already recorded and settled before the notice
+runs, so an outage, a refusal or a missing certificate leaves the
+decision standing and the notice skipped, and the authorization record
+remains the audit truth. A repeated reference (a recorded answer or a
+recorded capture) sends no second notice.
+
+The wording is plain: what happened to the purchase, what it means for
+the customer and what they can do. No ISO codes, no reason tokens, no
+account numbers. A decline names why in the customer's words and says
+that nothing was charged; a capture for less than approved announces the
+released difference.
+
+The two notices here are the decision and the capture. A band change on a
+credit line is the lending engine's event (it owns the bands), so its
+notice is raised there, through the same Post inbox.
+
 ## 3. Data Model
 
 55 domain tables in the service's own schema `payments` (all

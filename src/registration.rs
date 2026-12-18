@@ -155,6 +155,11 @@ const M2M_GRANTS: &[M2mGrant] = &[
             // reads are gated on.
             "bank8:ledger:accounts:read",
             "bank8:ledger:balances:read",
+            // BRD-13: the customer notice of each decision and capture lands
+            // in the customer's existing messages page (Sentin8:Post). The
+            // notice is not a money path: a refused notice never fails a
+            // settled decision - it is skipped.
+            "sentin8:post:write",
         ],
     },
     // The platform Cron workload fires the internal schedule routes with its

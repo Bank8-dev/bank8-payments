@@ -198,3 +198,103 @@ fn the_operator_card_book_lists_authorisations_with_their_certificate() {
         "the card-book data route is served"
     );
 }
+
+#[test]
+fn the_customer_notices_hook_into_the_decision_and_the_capture() {
+    // BRD-13: the customer is told about each decision and each capture, in
+    // plain words, through the messages page they already have.
+    let text = src("src/handlers/authorisations.rs");
+    let authorise = text
+        .find("pub async fn authorise(")
+        .expect("the authorise handler");
+    let rest = &text[authorise..];
+    let end = rest.find("\n/// ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("crate::notices::decision_notice(&answer)"),
+        "the decision notice is built from the recorded answer"
+    );
+    assert!(
+        body.contains("send_customer_notice("),
+        "the decision notice is sent to the card's customer"
+    );
+    assert!(
+        !body.contains("notices::decision_notice") || body.contains("send_customer_notice"),
+        "the decision notice is not built without being sent"
+    );
+
+    let capture = text
+        .find("pub async fn capture(")
+        .expect("the capture handler");
+    let rest = &text[capture..];
+    let end = rest.find("\n/// ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert_eq!(
+        body.matches("crate::notices::capture_notice(").count(),
+        2,
+        "both success paths of a capture (the draw owed and the draw posted) send the capture notice"
+    );
+
+    let notices = src("src/notices.rs");
+    assert!(
+        notices.contains("pub fn decision_notice(")
+            && notices.contains("pub fn capture_notice(")
+            && notices.contains("pub fn band_change_notice("),
+        "the three notices exist"
+    );
+    assert!(
+        notices.contains("NOTICE_BUDGET") && notices.contains("tokio::time::timeout"),
+        "the notice is bounded"
+    );
+    assert!(
+        notices.contains("if post_url.trim().is_empty()") && notices.contains("_ => false"),
+        "a refused or unconfigured notice is never fatal"
+    );
+}
+
+#[test]
+fn the_switch_workload_is_granted_the_post_scope_for_notices() {
+    let reg = src("src/registration.rs");
+    let start = reg
+        .find("workload: \"bank8-payments-switch\"")
+        .expect("the switch workload");
+    let rest = &reg[start..];
+    let end = rest.find("M2mGrant {").unwrap_or(rest.len());
+    assert!(
+        rest[..end].contains("\"sentin8:post:write\""),
+        "the switch certificate may send the customer notice to Post"
+    );
+}
+
+#[test]
+fn the_notice_recipient_is_resolved_through_the_declared_cross_schema_grant() {
+    // The customer notices address the customer's auth user, resolved from the
+    // cardholder to the ledger customer. That read is the service's one
+    // declared cross-schema grant and the service sets its own read context.
+    let text = src("src/handlers/authorisations.rs");
+    let start = text
+        .find("async fn send_customer_notice(")
+        .expect("the notice sender");
+    let rest = &text[start..];
+    let end = rest
+        .find("/// Read one card and its owner.")
+        .unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("ledger.customers cu ON cu.id = h.customer_id"),
+        "the recipient joins the cardholder to the ledger customer"
+    );
+    assert!(
+        body.contains("sentin8:holder:view-all"),
+        "the read runs under the service's own context, not the caller's"
+    );
+    assert!(
+        body.contains("crate::notices::send_notice("),
+        "the resolved recipient is handed to the Post send"
+    );
+    let reg = src("src/registration.rs");
+    assert!(
+        reg.contains("table: \"customers\"") && reg.contains("privilege: \"SELECT\""),
+        "the read stays inside the declared cross-schema grant"
+    );
+}

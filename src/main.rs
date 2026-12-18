@@ -79,6 +79,8 @@ mod manual_decisions;
 mod mdes;
 #[allow(dead_code)]
 mod membership_dirs;
+#[allow(dead_code)]
+mod notices;
 mod openapi;
 
 // The utoipa dump as a fn pointer for registration.rs (which cannot

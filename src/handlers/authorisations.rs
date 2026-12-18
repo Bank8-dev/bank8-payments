@@ -654,6 +654,89 @@ async fn recorded_answer(
     Ok(row.as_ref().map(row_to_answer))
 }
 
+/// Send the customer the notice of a decision or a capture (BRD-13).
+///
+/// The notice lands in the customer's existing messages page: a Sentin8:Post
+/// message addressed to the customer's auth user, resolved through the
+/// cardholder -> ledger customer link (the declared cross-schema grant). The
+/// wording is plain; the notice is bounded and NEVER fatal - the decision is
+/// already recorded and settled, so a refusal or a Post outage is logged and
+/// skipped, never an error the network sees.
+///
+/// `cardholder_id` is the card's holder; `subject`/`body` are the plain words
+/// from `crate::notices`.
+async fn send_customer_notice(
+    state: &AppState,
+    env_id: Uuid,
+    cardholder_id: Uuid,
+    subject: &str,
+    body: &str,
+) {
+    let Some(http) = state.config.switch_http.clone() else {
+        return;
+    };
+    if state.config.sentin8_post_url.trim().is_empty() {
+        return;
+    }
+    // Resolve the customer's auth user through the cardholder's customer id.
+    // The read runs under the service's own context, not the caller's: the
+    // notice is addressed by the platform, so it must find the holder whatever
+    // card (or network) raised the decision. `holder:view-all` with `m2m` is
+    // the cardholders SELECT policy's service-read branch.
+    let recipient = {
+        let mut tx = match state.pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                tracing::debug!(error = %e, "notice: pool begin failed - skipped");
+                return;
+            }
+        };
+        let _ = sqlx::query(
+            "SELECT sentin8_set_tenant_context($1, '', 'm2m', 'sentin8:holder:view-all')",
+        )
+        .bind(env_id)
+        .execute(&mut *tx)
+        .await;
+        let row: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
+            "SELECT cu.sentin8_auth_user_id, cu.email
+               FROM cardholders h
+               JOIN ledger.customers cu ON cu.id = h.customer_id
+              WHERE h.id = $1 AND h.env_id = $2
+              LIMIT 1",
+        )
+        .bind(cardholder_id)
+        .bind(env_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap_or(None);
+        let _ = tx.commit().await;
+        row
+    };
+    let (recipient_user_id, recipient_email) = match recipient {
+        Some((user_id, email)) => (user_id, email),
+        None => (None, None),
+    };
+    if recipient_user_id.is_none() && recipient_email.as_deref().unwrap_or("").is_empty() {
+        // No addressable customer yet (a customer that never signed up): no
+        // message can reach them. The decision record stands.
+        tracing::debug!(cardholder_id = %cardholder_id, "notice: customer has no reachable recipient - skipped");
+        return;
+    }
+    let ok = crate::notices::send_notice(
+        &http,
+        &state.config.sentin8_post_url,
+        env_id,
+        recipient_user_id,
+        recipient_email.as_deref(),
+        subject,
+        body,
+    )
+    .await;
+    if !ok {
+        tracing::warn!(cardholder_id = %cardholder_id, "notice: Post did not accept the customer notice - decision stands");
+    }
+}
+
 /// Read one card and its owner. The cardholders table is holder-scoped by
 /// row security, so the read runs under the caller's full tenant context;
 /// a card the caller may not see reads as absent.
@@ -1142,10 +1225,16 @@ pub async fn authorise(
     // its event on one transaction.
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context_ext(&mut tx, &a).await;
+    // Track the card's holder and whether this pass produced the answer (a
+    // repeated reference is not a new decision and sends no second notice).
+    let mut notice_holder: Option<Uuid> = None;
+    let mut freshly_decided = false;
     let answer = match outcome {
         // A repeated reference: the answer is the record itself.
         Outcome::Recorded { answer, card: _ } if is_recorded(&answer) => answer,
         Outcome::Recorded { answer, card } => {
+            notice_holder = Some(card.cardholder_id);
+            freshly_decided = true;
             let publisher = event_streaming::PublisherIdentity::from_parts(
                 bearer_token_of(&headers),
                 Some(a.subject().to_string()),
@@ -1167,6 +1256,17 @@ pub async fn authorise(
         }
     };
     tx.commit().await.map_err(err_db)?;
+
+    // BRD-13: tell the customer, in plain words, what the decision was and
+    // why. Bounded and never fatal - the decision is recorded and stands; a
+    // Post outage only skips the notice.
+    if freshly_decided {
+        if let Some(holder) = notice_holder {
+            let (subject, body) = crate::notices::decision_notice(&answer);
+            send_customer_notice(&state, a.env_id(), holder, &subject, &body).await;
+        }
+    }
+
     Ok(Json(answer))
 }
 
@@ -1325,6 +1425,8 @@ struct Capturable {
     account_id: Uuid,
     denomination: String,
     capture_state: switch::CaptureState,
+    /// The card's holder, for the customer notice of the capture.
+    cardholder_id: Uuid,
 }
 
 fn capture_state_from(s: &str) -> switch::CaptureState {
@@ -1342,7 +1444,8 @@ async fn load_capturable(
     external_ref: &str,
 ) -> Result<Option<Capturable>, (StatusCode, String)> {
     let row = sqlx::query(
-        "SELECT id, approved_amount, hold_id, account_id, denomination, capture_state \
+        "SELECT id, decision_id, approved_amount, hold_id, account_id, denomination, \
+                capture_state, cardholder_id \
          FROM card_authorisations WHERE env_id = $1 AND external_ref = $2",
     )
     .bind(env_id)
@@ -1352,12 +1455,13 @@ async fn load_capturable(
     .map_err(err_db)?;
     Ok(row.as_ref().map(|r| Capturable {
         id: r.get("id"),
-        decision_id: r.get("decision_id"),
+        decision_id: r.get::<Option<Uuid>, _>("decision_id"),
         approved_amount: r.get("approved_amount"),
         hold_id: r.get::<Option<Uuid>, _>("hold_id").unwrap_or_default(),
         account_id: r.get("account_id"),
         denomination: r.get("denomination"),
         capture_state: capture_state_from(r.get("capture_state")),
+        cardholder_id: r.get("cardholder_id"),
     }))
 }
 
@@ -1690,6 +1794,12 @@ pub async fn capture(
         .await
         .map_err(err_db)?;
         tx.commit().await.map_err(err_db)?;
+        let (subject, body) = crate::notices::capture_notice(
+            &capturable.approved_amount,
+            &req.settled_amount,
+            &capturable.denomination,
+        );
+        send_customer_notice(&state, env_id, capturable.cardholder_id, &subject, &body).await;
         return Ok(Json(CaptureAnswer {
             id: Some(capturable.id),
             external_ref: reference,
@@ -1729,6 +1839,15 @@ pub async fn capture(
         .map_err(err_db)?;
         tx.commit().await.map_err(err_db)?;
     }
+
+    // BRD-13: tell the customer, in plain words, what was taken and for how
+    // much. Bounded and never fatal - the capture is settled and stands.
+    let (subject, body) = crate::notices::capture_notice(
+        &capturable.approved_amount,
+        &req.settled_amount,
+        &capturable.denomination,
+    );
+    send_customer_notice(&state, env_id, capturable.cardholder_id, &subject, &body).await;
 
     Ok(Json(CaptureAnswer {
         id: Some(capturable.id),
