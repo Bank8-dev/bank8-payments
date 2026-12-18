@@ -151,3 +151,50 @@ fn every_payments_handler_route_accepts_the_workload_certificate() {
         offenders.join("; ")
     );
 }
+
+#[test]
+fn the_operator_card_book_lists_authorisations_with_their_certificate() {
+    // BRD-14: the operator view of the card book lists authorizations,
+    // decisions and captures with the certificate each decision read.
+    let data = src("src/admin_data.rs");
+    let start = data
+        .find("pub async fn list_card_book_admin(")
+        .expect("the card-book handler");
+    let rest = &data[start..];
+    let end = rest
+        .find("\n/// Generic bounded-list helper")
+        .unwrap_or(rest.len());
+    let body = &rest[..end];
+    for col in [
+        "certificate_id",
+        "decision_id",
+        "capture_state",
+        "capture_ref",
+        "hold_id",
+    ] {
+        assert!(body.contains(col), "the card-book query selects `{col}`");
+    }
+    let ui = src("src/admin_ui.rs");
+    assert!(
+        ui.contains("fn card_book_page()"),
+        "the card-book SDUI page exists"
+    );
+    assert!(
+        ui.contains("\"card-book\" => card_book_page()"),
+        "the page is dispatched"
+    );
+    let reg = src("src/registration.rs");
+    assert!(
+        reg.contains("route: \"card-book\""),
+        "the page is advertised to Dash"
+    );
+    assert!(
+        reg.contains("data_endpoint: \"/v1/admin/card-book\""),
+        "the page names its data endpoint"
+    );
+    let server = src("src/server.rs");
+    assert!(
+        server.contains("/v1/admin/card-book"),
+        "the card-book data route is served"
+    );
+}

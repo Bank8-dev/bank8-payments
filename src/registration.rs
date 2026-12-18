@@ -407,6 +407,13 @@ const ADMIN_UI_PAGES: &[AdminUiPage] = &[
         icon: "0xe19f",
     },
     AdminUiPage {
+        route: "card-book",
+        label: "Card book",
+        ui_endpoint: "/v1/admin/ui/card-book",
+        data_endpoint: "/v1/admin/card-book",
+        icon: "0xe1a9",
+    },
+    AdminUiPage {
         route: "files",
         label: "Files",
         ui_endpoint: "/v1/admin/ui/files",

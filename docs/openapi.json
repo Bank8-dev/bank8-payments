@@ -338,6 +338,38 @@
         "security": []
       }
     },
+    "/v1/admin/card-book": {
+      "get": {
+        "tags": [
+          "payments-admin"
+        ],
+        "summary": "`GET /v1/admin/card-book` - the operator view of the card book (BRD-14).",
+        "description": "Each row is an authorization with the decision it read, the certificate\nthat decision enforced, the hold that reserved it and the capture that\nsettled it (or its state when none did). Bounded to the latest 200.",
+        "operationId": "list_card_book_admin",
+        "responses": {
+          "200": {
+            "description": "The card book: authorizations, decisions and captures",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AdminCardBookRow"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Caller lacks the payments admin scope"
+          }
+        },
+        "security": []
+      }
+    },
     "/v1/admin/cards": {
       "get": {
         "tags": [
@@ -1636,6 +1668,145 @@
         ]
       }
     },
+    "/v1/authorisations": {
+      "post": {
+        "tags": [
+          "authorisations"
+        ],
+        "summary": "`POST /v1/authorisations` - the hot path. A network asks; the switch\nanswers: approved with its hold, or declined with its reason.",
+        "operationId": "authorise",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthorisationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorisationAnswer"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:authorisations:write"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:authorisations:write": []
+          }
+        ]
+      }
+    },
+    "/v1/authorisations/{ref}": {
+      "get": {
+        "tags": [
+          "authorisations"
+        ],
+        "summary": "`GET /v1/authorisations/{ref}` - the recorded answer for a network\nreference, for a network that asks again or an operator resolving a\ndispute.",
+        "operationId": "get_authorisation",
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "The network reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The recorded answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorisationAnswer"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No authorization carries this reference"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:authorisations:read": []
+          }
+        ]
+      }
+    },
+    "/v1/authorisations/{ref}/capture": {
+      "post": {
+        "tags": [
+          "authorisations"
+        ],
+        "summary": "`POST /v1/authorisations/{ref}/capture` - presentment: settle an\napproved authorization at its settled amount.",
+        "description": "The record's capture state makes the two ledger calls safe to retry: the\nrow moves to `releasing` before the authorization hold is released and\nto `captured` only after the capture hold is confirmed, so a capture\nretried after a crash converges on `captured` instead of releasing or\nholding twice.",
+        "operationId": "capture",
+        "parameters": [
+          {
+            "name": "ref",
+            "in": "path",
+            "description": "The network reference of the authorization",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The capture",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureAnswer"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:authorisations:write"
+          },
+          "404": {
+            "description": "No authorization carries this reference"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:authorisations:write": []
+          }
+        ]
+      }
+    },
     "/v1/business-day-definitions": {
       "get": {
         "tags": [
@@ -2382,6 +2553,49 @@
         ]
       }
     },
+    "/v1/cards/digital": {
+      "post": {
+        "tags": [
+          "payments"
+        ],
+        "summary": "`POST /v1/cards/digital` - issue a card that exists only in the app, for\na customer who wants no plastic.",
+        "description": "The card starts in `pending_creation`, like every new card, and is\nactivated separately. With no card key configured this refuses: an\nunprotected card number is never stored.",
+        "operationId": "issue_standalone_digital",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueDigitalCardRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The digital card",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:payments:cards:write scope"
+          },
+          "503": {
+            "description": "No card key is configured"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:cards:write": []
+          }
+        ]
+      }
+    },
     "/v1/cards/issuance": {
       "get": {
         "tags": [
@@ -3055,6 +3269,98 @@
         "security": []
       }
     },
+    "/v1/cards/{id}/authorisations": {
+      "get": {
+        "tags": [
+          "authorisations"
+        ],
+        "summary": "`GET /v1/cards/{id}/authorisations` - one card's authorizations, newest\nfirst: the history a card's detail page and a dispute read.",
+        "operationId": "list_card_authorisations",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Card id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The card's authorizations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AuthorisationAnswer"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:payments:authorisations:read"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:authorisations:read": []
+          }
+        ]
+      }
+    },
+    "/v1/cards/{id}/digital-twin": {
+      "post": {
+        "tags": [
+          "payments"
+        ],
+        "summary": "`POST /v1/cards/{id}/digital-twin` - issue the in-app twin of a physical\ncard.",
+        "description": "The twin is the same card seen in the app: it shares the physical card's\nnumber and expiry, copied while still encrypted, so the number is never\nin clear on this path. One physical card has one twin; asking again\nanswers CONFLICT rather than creating a second. The caller must be able\nto act for the card's cardholder.",
+        "operationId": "issue_digital_twin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The PHYSICAL card's id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The twin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:payments:cards:write scope"
+          },
+          "404": {
+            "description": "Card not found"
+          },
+          "409": {
+            "description": "Not a physical card, it already has a twin, or it has no stored details"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:cards:write": []
+          }
+        ]
+      }
+    },
     "/v1/cards/{id}/encrypted-session": {
       "post": {
         "tags": [
@@ -3240,6 +3546,57 @@
           }
         },
         "security": []
+      }
+    },
+    "/v1/cards/{id}/reveal": {
+      "post": {
+        "tags": [
+          "payments"
+        ],
+        "summary": "`POST /v1/cards/{id}/reveal` - show a card's number, expiry and security\ncode, and record that it was shown.",
+        "description": "A POST, not a GET: the reveal has a side effect (a journal row) and\nreturns the most sensitive value the bank holds, so it is never cached,\nnever pre-fetched, and never repeated by a replay. The caller must own\nthe card: a customer sees their own cards only, and a card that belongs\nto someone else answers NOT FOUND, never FORBIDDEN (a forbidden answer\nwould confirm that the card exists).\n\nThe journal row commits in the SAME transaction as the read it\ndescribes, so a successful reveal is never missing its record. It holds\nthe masked number only.",
+        "operationId": "reveal_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Card ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The card's clear details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevealedCardDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing bank8:payments:cards:read scope"
+          },
+          "404": {
+            "description": "Card not found, or not the caller's"
+          },
+          "409": {
+            "description": "The card holds no stored details"
+          },
+          "503": {
+            "description": "Details cannot be revealed right now (no key, or the stored value does not decrypt)"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:cards:read": []
+          }
+        ]
       }
     },
     "/v1/cards/{id}/unfreeze": {
@@ -5451,6 +5808,43 @@
         "security": []
       }
     },
+    "/v1/internal/schedules/run": {
+      "post": {
+        "tags": [
+          "payments-internal"
+        ],
+        "operationId": "internal_schedule_run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The sweep's result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleRunReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The schedule type is not one this service runs"
+          },
+          "401": {
+            "description": "Not authenticated"
+          }
+        },
+        "security": []
+      }
+    },
     "/v1/internal/schedules/trigger": {
       "post": {
         "tags": [
@@ -7396,6 +7790,52 @@
         ]
       }
     },
+    "/v1/sandbox/cards/iso8583/simulate": {
+      "post": {
+        "tags": [
+          "sandbox"
+        ],
+        "summary": "`POST /v1/sandbox/cards/iso8583/simulate` - play one authorization scene\nagainst the switch, over the wire format a network uses.",
+        "description": "The simulator holds no authority of its own. It forwards the CALLER's\nbearer token to the switch, and the switch's own token check and Shield\ngate decide whether the authorization is allowed, exactly as if the\ncaller had sent the request itself. The simulator is reachable only\nwhere the sandbox feature gate is on.",
+        "operationId": "sandbox_simulate_iso8583",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Iso8583SimulateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The scene's messages and the switch's verdict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Iso8583SimulateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:sandbox:write"
+          },
+          "503": {
+            "description": "The sandbox feature gate is off"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:sandbox:write": []
+          }
+        ]
+      }
+    },
     "/v1/sandbox/cards/simulate": {
       "post": {
         "tags": [
@@ -8232,6 +8672,104 @@
           }
         }
       },
+      "AdminCardBookRow": {
+        "type": "object",
+        "description": "One card-book row (BRD-14): an authorization with its decision, certificate\nand capture.",
+        "required": [
+          "id",
+          "external_ref",
+          "card_id",
+          "outcome",
+          "response_code",
+          "amount",
+          "approved_amount",
+          "denomination",
+          "capture_state",
+          "captured_amount",
+          "latency_ms",
+          "created_at"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string"
+          },
+          "approved_amount": {
+            "type": "string"
+          },
+          "capture_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The capture reference, once the acquirer presented the authorization."
+          },
+          "capture_state": {
+            "type": "string",
+            "description": "Capture state: awaiting_presentment | releasing | captured | expired."
+          },
+          "captured_amount": {
+            "type": "string"
+          },
+          "card_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "certificate_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The certificate the decision read - the audit spine for disputes."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "decision_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The credit engine's decision, when one was asked."
+          },
+          "decline_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "denomination": {
+            "type": "string"
+          },
+          "external_ref": {
+            "type": "string"
+          },
+          "hold_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The ledger hold that reserved the approval."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "response_code": {
+            "type": "string"
+          }
+        }
+      },
       "AdminDataRows": {
         "oneOf": [
           {
@@ -8699,6 +9237,82 @@
           }
         }
       },
+      "AuthorisationAnswer": {
+        "type": "object",
+        "description": "The assembled answer for one authorization.",
+        "required": [
+          "id",
+          "external_ref",
+          "card_id",
+          "outcome",
+          "response_code",
+          "amount",
+          "approved_amount",
+          "denomination",
+          "latency_ms"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string"
+          },
+          "approved_amount": {
+            "type": "string"
+          },
+          "card_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "certificate_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "decision_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "decline_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "denomination": {
+            "type": "string"
+          },
+          "external_ref": {
+            "type": "string",
+            "description": "The network's reference, echoed back."
+          },
+          "hold_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The switch's record id."
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "response_code": {
+            "type": "string"
+          }
+        }
+      },
       "AuthorisationExpiryRequest": {
         "type": "object",
         "properties": {
@@ -8713,6 +9327,60 @@
               "null"
             ],
             "format": "uuid"
+          }
+        }
+      },
+      "AuthorisationRequest": {
+        "type": "object",
+        "description": "One authorization as a network asks for it.\n\nThe card is named by its id (the PCI-safe token every external system\nuses for a card). The funding account and the credit line are issuer-side\nconfiguration of the card's product: the ledger account the hold reserves\nagainst, and the line the decision is asked for. The switch verifies\nboth belong to this tenant and never derives funding policy itself.",
+        "required": [
+          "external_ref",
+          "card_id",
+          "account_id",
+          "amount",
+          "denomination"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The ledger account the hold reserves against (credit) or the\ncustomer's own account a debit is taken from (debit)."
+          },
+          "amount": {
+            "type": "string"
+          },
+          "card_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "denomination": {
+            "type": "string"
+          },
+          "external_ref": {
+            "type": "string",
+            "description": "The network's reference for this transaction. The idempotency key: a\nre-send returns the recorded answer."
+          },
+          "line_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The credit line the decision is asked for. Absent for a debit card:\na debit spends the customer's own account and has no line."
+          },
+          "merchant": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settlement_account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Where a debit purchase is paid to: the acquirer's settlement account.\nIgnored on the credit path, which settles through the draw on the\ncapture. A debit card debits `account_id` and credits this account in\none posting, and approves only once the posting is confirmed."
           }
         }
       },
@@ -8816,6 +9484,88 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "CaptureAnswer": {
+        "type": "object",
+        "description": "The answer to a presentment. `refusal` is set when the presentment was\nnot accepted, and says why; the hold is untouched in every such case.",
+        "required": [
+          "external_ref",
+          "capture_state"
+        ],
+        "properties": {
+          "capture_state": {
+            "type": "string",
+            "description": "The record's capture state after this request."
+          },
+          "draw": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DrawState",
+                "description": "Where the draw behind a settled capture stands. The reservation is\nsettled either way; this says whether the money moved."
+              }
+            ]
+          },
+          "external_ref": {
+            "type": "string",
+            "description": "The network reference of the authorization."
+          },
+          "hold_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The ledger hold that reserves the settled amount once captured."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The authorization record's id, when one was found."
+          },
+          "refusal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settled_amount": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The settled amount, set only once the capture settled."
+          }
+        }
+      },
+      "CaptureRequest": {
+        "type": "object",
+        "description": "One presentment as the acquirer sends it.",
+        "required": [
+          "capture_ref",
+          "settled_amount",
+          "settlement_account_id"
+        ],
+        "properties": {
+          "capture_ref": {
+            "type": "string",
+            "description": "The acquirer's reference for this presentment. The idempotency key:\na re-send returns the recorded capture."
+          },
+          "settled_amount": {
+            "type": "string",
+            "description": "The amount that actually settled, which must sit inside the approval."
+          },
+          "settlement_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The acquirer's settlement account: where the drawn amount lands. A\ncard draw funds the customer's purchase, so the money leaves the\nline's account for the party that is owed it."
           }
         }
       },
@@ -8931,6 +9681,7 @@
           "name",
           "type",
           "status",
+          "configuration",
           "created_at"
         ],
         "properties": {
@@ -8940,6 +9691,9 @@
               "null"
             ],
             "format": "uuid"
+          },
+          "configuration": {
+            "description": "The product's configuration, as stored. The debit path reads the\nfunding policy a product declares out of it (`DESIGN.md \"The debit\nrail\"`): a product that declares none leaves a short account short."
           },
           "created_at": {
             "type": "string",
@@ -8987,6 +9741,7 @@
           "cardholder_id",
           "status",
           "card_type",
+          "form_factor",
           "created_at"
         ],
         "properties": {
@@ -9022,6 +9777,10 @@
               "null"
             ]
           },
+          "form_factor": {
+            "type": "string",
+            "description": "The card's form: `physical`, `digital`, or `digital_twin`."
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -9034,6 +9793,14 @@
           },
           "status": {
             "type": "string"
+          },
+          "twin_of_card_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "For a digital twin, the physical card it is the twin of."
           }
         }
       },
@@ -9985,6 +10752,42 @@
           }
         }
       },
+      "DrawState": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The engine drew the decision; the posting id is the ledger's when\nthe engine reported one.",
+            "required": [
+              "Posted"
+            ],
+            "properties": {
+              "Posted": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid",
+                "description": "The engine drew the decision; the posting id is the ledger's when\nthe engine reported one."
+              }
+            }
+          },
+          {
+            "type": "string",
+            "description": "The engine did not answer in time or refused; the draw is still owed.",
+            "enum": [
+              "Owed"
+            ]
+          },
+          {
+            "type": "string",
+            "description": "The engine accepted but its answer could not be read; a retried\ncapture reads the recorded draw.",
+            "enum": [
+              "Unconfirmed"
+            ]
+          }
+        ],
+        "description": "Where the draw behind a capture stands. The reservation is settled\neither way; this says whether the money moved."
+      },
       "EncryptedSessionResponse": {
         "type": "object",
         "description": "Response returned when an encrypted card session is created.",
@@ -10586,6 +11389,168 @@
           "version": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "Iso8583SimulateRequest": {
+        "type": "object",
+        "description": "One run of the authorization simulator: a scene, played against a card\nand the line it spends against.\n\nThe card is named by its id, which the switch requires. A network names\na card by its account number, and this service stores the number only\nencrypted, so the request carries the id beside the number: the role an\nissuer's account-number directory plays.",
+        "required": [
+          "scene",
+          "card_id",
+          "account_id",
+          "line_id",
+          "amount",
+          "currency",
+          "currency_code",
+          "pan",
+          "expiry",
+          "acceptor_id",
+          "reference"
+        ],
+        "properties": {
+          "acceptor_id": {
+            "type": "string",
+            "description": "The merchant's identifier, as the acceptor field carries it."
+          },
+          "account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The ledger account the hold reserves against."
+          },
+          "amount": {
+            "type": "string",
+            "description": "The amount, in the currency's major units."
+          },
+          "card_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The card the authorization is for."
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency's ISO 4217 alphabetic code, as the switch takes it."
+          },
+          "currency_code": {
+            "type": "string",
+            "description": "The currency's ISO 4217 numeric code, as the wire carries it."
+          },
+          "expiry": {
+            "type": "string",
+            "description": "Expiry, as `YYMM`."
+          },
+          "line_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The credit line the decision is asked for."
+          },
+          "pan": {
+            "type": "string",
+            "description": "The card's account number, as the wire carries it."
+          },
+          "partial_amount": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The amount to approve for a partial approval, when the scene is one."
+          },
+          "reference": {
+            "type": "string",
+            "description": "The network's reference for this transaction."
+          },
+          "scene": {
+            "type": "string",
+            "description": "The scene to play."
+          }
+        }
+      },
+      "Iso8583SimulateResponse": {
+        "type": "object",
+        "description": "The simulator's answer: the messages that passed both ways, the switch's\nverdict, and the scene that was played.",
+        "required": [
+          "id",
+          "simulation_type",
+          "simulated",
+          "scene",
+          "request",
+          "response",
+          "response_code",
+          "outcome",
+          "reference",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "outcome": {
+            "type": "string",
+            "description": "The outcome the switch decided, in its own words."
+          },
+          "reference": {
+            "type": "string",
+            "description": "The network reference, echoed."
+          },
+          "request": {
+            "type": "string",
+            "description": "The request as the network sent it."
+          },
+          "response": {
+            "type": "string",
+            "description": "The response the network received."
+          },
+          "response_code": {
+            "type": "string",
+            "description": "The response code the response carries."
+          },
+          "scene": {
+            "type": "string"
+          },
+          "simulated": {
+            "type": "boolean",
+            "description": "Always `true`: the simulator never contacts a real network."
+          },
+          "simulation_type": {
+            "type": "string"
+          }
+        }
+      },
+      "IssueDigitalCardRequest": {
+        "type": "object",
+        "description": "The body of a standalone digital card issue request.",
+        "required": [
+          "cardholder_id",
+          "pan"
+        ],
+        "properties": {
+          "card_product_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "cardholder_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The cardholder the card belongs to."
+          },
+          "expiry_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The expiry."
+          },
+          "pan": {
+            "type": "string",
+            "description": "The full card number. It is encrypted before it is stored."
           }
         }
       },
@@ -11833,6 +12798,37 @@
           }
         }
       },
+      "RevealedCardDetails": {
+        "type": "object",
+        "description": "A card's clear details, returned exactly once per request and never\nstored.",
+        "required": [
+          "card_id",
+          "pan",
+          "cvv"
+        ],
+        "properties": {
+          "card_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The card the details belong to."
+          },
+          "cvv": {
+            "type": "string",
+            "description": "The card verification value."
+          },
+          "expiry_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The expiry as stored."
+          },
+          "pan": {
+            "type": "string",
+            "description": "The full primary account number."
+          }
+        }
+      },
       "RoleViewResponse": {
         "type": "object",
         "required": [
@@ -12053,6 +13049,39 @@
           },
           "simulation_type": {
             "type": "string"
+          }
+        }
+      },
+      "ScheduleRunReply": {
+        "type": "object",
+        "required": [
+          "schedule_type",
+          "result"
+        ],
+        "properties": {
+          "result": {},
+          "schedule_type": {
+            "type": "string"
+          }
+        }
+      },
+      "ScheduleRunRequest": {
+        "type": "object",
+        "description": "`POST /v1/internal/schedules/run` - the platform Cron's proxy-back fire.\n\nCron posts `{schedule_type, env_id, ...}` here (DESIGN.md \"Schedules and\nthe maintenance sweep\"). The service dispatches on `schedule_type` to\nits own sweeps; a type it does not know is refused, never run as\nanother.",
+        "properties": {
+          "env_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The environment to sweep. Omitted means the caller's own."
+          },
+          "schedule_type": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

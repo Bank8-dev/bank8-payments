@@ -557,6 +557,10 @@ pub fn routes(
         )
         .route("/v1/admin/rules", get(crate::admin_data::list_rules_admin))
         .route("/v1/admin/cards", get(crate::admin_data::list_cards_admin))
+        .route(
+            "/v1/admin/card-book",
+            get(crate::admin_data::list_card_book_admin),
+        )
         .route("/v1/admin/files", get(crate::admin_data::list_files_admin))
         .route(
             "/v1/admin/integrations",

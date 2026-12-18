@@ -220,6 +220,95 @@ pub async fn list_payments_admin(
     Ok(Json(AdminDataRows::Items { items }))
 }
 
+/// One card-book row (BRD-14): an authorization with its decision, certificate
+/// and capture.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AdminCardBookRow {
+    pub id: Uuid,
+    pub external_ref: String,
+    pub card_id: Uuid,
+    pub outcome: String,
+    pub response_code: String,
+    pub decline_reason: Option<String>,
+    pub amount: rust_decimal::Decimal,
+    pub approved_amount: rust_decimal::Decimal,
+    pub denomination: String,
+    /// The credit engine's decision, when one was asked.
+    pub decision_id: Option<Uuid>,
+    /// The certificate the decision read - the audit spine for disputes.
+    pub certificate_id: Option<Uuid>,
+    /// The ledger hold that reserved the approval.
+    pub hold_id: Option<Uuid>,
+    /// The capture reference, once the acquirer presented the authorization.
+    pub capture_ref: Option<String>,
+    /// Capture state: awaiting_presentment | releasing | captured | expired.
+    pub capture_state: String,
+    pub captured_amount: rust_decimal::Decimal,
+    pub latency_ms: i32,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/admin/card-book",
+    responses(
+        (status = 200, description = "The card book: authorizations, decisions and captures", body = Vec<AdminCardBookRow>),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Caller lacks the payments admin scope"),
+    ),
+    security(),
+    tag = "payments-admin",
+)]
+/// `GET /v1/admin/card-book` - the operator view of the card book (BRD-14).
+///
+/// Each row is an authorization with the decision it read, the certificate
+/// that decision enforced, the hold that reserved it and the capture that
+/// settled it (or its state when none did). Bounded to the latest 200.
+pub async fn list_card_book_admin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AdminCardBookRow>>, (StatusCode, String)> {
+    let a = require_admin_reader(&state, &headers).await?;
+    let mut conn = state.pool.acquire().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, a.env_id()).await;
+    let rows = sqlx::query(
+        r#"SELECT id, external_ref, card_id, outcome, response_code, decline_reason,
+                  amount, approved_amount, denomination, decision_id, certificate_id,
+                  hold_id, capture_ref, capture_state, captured_amount, latency_ms,
+                  created_at
+             FROM card_authorisations
+            WHERE env_id = $1
+            ORDER BY created_at DESC LIMIT 200"#,
+    )
+    .bind(a.env_id())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    let items: Vec<AdminCardBookRow> = rows
+        .iter()
+        .map(|r| AdminCardBookRow {
+            id: r.get("id"),
+            external_ref: r.get("external_ref"),
+            card_id: r.get("card_id"),
+            outcome: r.get("outcome"),
+            response_code: r.get("response_code"),
+            decline_reason: r.get("decline_reason"),
+            amount: r.get("amount"),
+            approved_amount: r.get("approved_amount"),
+            denomination: r.get("denomination"),
+            decision_id: r.get("decision_id"),
+            certificate_id: r.get("certificate_id"),
+            hold_id: r.get("hold_id"),
+            capture_ref: r.get("capture_ref"),
+            capture_state: r.get("capture_state"),
+            captured_amount: r.get("captured_amount"),
+            latency_ms: r.get("latency_ms"),
+            created_at: r.get("created_at"),
+        })
+        .collect();
+    Ok(Json(items))
+}
+
 /// Generic bounded-list helper for the remaining admin resources.
 // Annotated variant (OAPEC §2): every served route is spec'd - the macro
 // emits the utoipa::path attribute with the route's real path/resource.

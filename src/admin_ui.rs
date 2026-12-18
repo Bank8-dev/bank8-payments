@@ -50,6 +50,7 @@ pub async fn get_admin_ui(
         "payments" => payments_page(),
         "rules" => rules_page(),
         "cards" => cards_page(),
+        "card-book" => card_book_page(),
         "files" => files_page(),
         "integrations" => integrations_page(),
         "parameters" => parameters_page(),
@@ -284,6 +285,59 @@ fn cards_page() -> AdminUiPage {
             filterable: true,
             page_size: 20,
             empty_message: Some("No cards found.".into()),
+            row_link: None,
+            row_actions: vec![],
+        }))
+        .build()
+}
+
+fn card_book_page() -> AdminUiPage {
+    // BRD-14: the operator view of the card book - authorizations, the
+    // decision each read, the certificate it enforced, and the capture.
+    AdminPage::new("Card book")
+        .widget(SduiWidget::DataTable(WidgetDataTable {
+            columns: vec![
+                WidgetDataTableColumn {
+                    key: "external_ref".into(),
+                    label: "Reference".into(),
+                    sortable: false,
+                    width: None,
+                    format: None,
+                },
+                WidgetDataTableColumn {
+                    key: "outcome".into(),
+                    label: "Outcome".into(),
+                    sortable: true,
+                    width: None,
+                    format: None,
+                },
+                WidgetDataTableColumn {
+                    key: "approved_amount".into(),
+                    label: "Approved".into(),
+                    sortable: true,
+                    width: None,
+                    format: None,
+                },
+                WidgetDataTableColumn {
+                    key: "certificate_id".into(),
+                    label: "Certificate".into(),
+                    sortable: false,
+                    width: None,
+                    format: None,
+                },
+                WidgetDataTableColumn {
+                    key: "capture_state".into(),
+                    label: "Capture".into(),
+                    sortable: true,
+                    width: None,
+                    format: None,
+                },
+            ],
+            data_endpoint: "/card-book".into(),
+            sortable: true,
+            filterable: true,
+            page_size: 20,
+            empty_message: Some("No authorizations in the card book.".into()),
             row_link: None,
             row_actions: vec![],
         }))

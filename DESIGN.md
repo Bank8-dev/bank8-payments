@@ -559,6 +559,13 @@ shared across the whole authorization path:
 Admin/SDUI: `/v1/admin/ui/{page}` + `/v1/admin/{resource}` (policy-sets/
 relations/attributes shared pages + payments data plane).
 
+**The card book (BRD-14).** `GET /v1/admin/card-book` is the operator view of
+the card book: every authorization with the decision it read, the certificate
+that decision enforced, the hold that reserved it and the capture that settled
+it (or its capture state when none did). It is served as the `card-book` SDUI
+page (`GET /v1/admin/ui/card-book`) so the operator console renders it like
+every other admin page, gated on `bank8:payments:payments:read`.
+
 **Event families** (family `payments`, DBX producer path): the
 `ResourceType` catalogue drives `bank8:payments:{resource}:{operation}`
 events for all 25 resource types - `instruction`, `payment`,
