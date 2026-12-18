@@ -361,6 +361,34 @@ funds, decline for a frozen card and a slow response. It is marked
 `SIMULATED` and sits under the exposure guard like the ISO 8583
 simulator.
 
+**The device wallet token simulator** (`wallet_token_simulator`). The
+simulator plays the two outside parties of EMV payment tokenisation: the
+token requestor (the wallet on the device, asking for a token) and the
+token service provider (the party that issues the token and the payment
+account reference the token resolves to). It is pure and deterministic, and
+it sits under the exposure guard like the ISO 8583 simulator.
+
+The script follows the specification's message flow: a token request names
+the card, the requestor's identifier and the device kind (`phone`, `watch`,
+`tablet`, `wearable`); the issuer decides eligibility (an active card is
+eligible, a frozen, cancelled or unknown card is not); an eligible card is
+issued a token in the `active` state with a token reference and a payment
+account reference (PAR). The token reference is derived from the card, the
+requestor and the token's position on the card, so a re-provision after a
+delete or a second wallet yields a different token. The PAR is derived from
+the card alone: it is the stable id behind the PAN that every token for that
+card shares, as the specification defines it. The token lifecycle is
+`active <-> suspended` and `* -> deleted`, forward-only: a deleted token is
+never reinstated, and a request for the state the token is already in is not
+a transition.
+
+The simulator holds no authority of its own. The sandbox handler owns the
+card gate (the card must exist in the caller's environment and be active),
+records the issued token in `payments.card_tokens` (the same row a real token
+service provider's issuance produces) and answers the refusal for an
+ineligible card rather than inventing a token. The route sits behind the
+sandbox feature gate and `bank8:payments:sandbox:write`.
+
 **The ISO 8583 authorization simulator.** The simulator plays the card
 network: it is the outside party that asks the switch for a decision,
 so the authorization path can be exercised without a real one. It lives

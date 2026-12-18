@@ -65,4 +65,5 @@ pub mod swift_agi;
 pub mod templates;
 pub mod tips_flows;
 pub mod visa_dps;
+pub mod wallet_token_simulator;
 pub mod worker;

@@ -840,6 +840,13 @@ pub fn routes(
             "/v1/sandbox/cards/iso8583/simulate",
             post(crate::pay_api::sandbox_simulate_iso8583),
         )
+        // The device wallet token simulator (SIM-3, DESIGN.md "The device
+        // wallet token simulator"): issues a token and its payment account
+        // reference for a card.
+        .route(
+            "/v1/sandbox/wallet-tokens/simulate",
+            post(crate::pay_api::sandbox_simulate_wallet_token),
+        )
         .route(
             "/v1/sandbox/credit-transfers/simulate",
             post(crate::pay_api::sandbox_simulate_credit_transfer),

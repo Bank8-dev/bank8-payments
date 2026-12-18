@@ -8066,6 +8066,58 @@
         ]
       }
     },
+    "/v1/sandbox/wallet-tokens/simulate": {
+      "post": {
+        "tags": [
+          "sandbox"
+        ],
+        "summary": "`POST /v1/sandbox/wallet-tokens/simulate` - issue a device wallet token for\na card, under the EMV tokenisation specification.",
+        "description": "The simulator issues the token and its payment account reference through\nthe scripted flow in `wallet_token_simulator`, and records the token\nagainst the card in `payments.card_tokens` (the same row a real token\nservice provider's issuance produces). A frozen, cancelled or unknown card\nis refused: eligibility is the issuer's gate.",
+        "operationId": "sandbox_simulate_wallet_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WalletTokenSimulateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The issued token and its payment account reference",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WalletTokenSimulateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:sandbox:write"
+          },
+          "404": {
+            "description": "Card not found"
+          },
+          "422": {
+            "description": "The card is not eligible, or the request is malformed"
+          },
+          "503": {
+            "description": "The sandbox feature gate is off"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:sandbox:write": []
+          }
+        ]
+      }
+    },
     "/v1/tasks": {
       "get": {
         "tags": [
@@ -14025,6 +14077,102 @@
         }
       },
       "Value": {},
+      "WalletTokenSimulateRequest": {
+        "type": "object",
+        "description": "One run of the device wallet token simulator: provision a token for a card\ninto a wallet, or move an issued token through its lifecycle.\n\nThe simulator plays the token requestor and the token service provider of\nthe EMV tokenisation specification. It holds no authority of its own: the\ncard the request names must belong to the caller's environment and be\nactive, and the sandbox feature gate must be on.",
+        "required": [
+          "card_id",
+          "token_requestor_id",
+          "device_type"
+        ],
+        "properties": {
+          "card_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The card the token is for."
+          },
+          "device_type": {
+            "type": "string",
+            "description": "The device the token is provisioned onto: `phone`, `watch`, `tablet`\nor `wearable`."
+          },
+          "token_requestor_id": {
+            "type": "string",
+            "description": "The token requestor's identifier (the wallet's own id with the TSP)."
+          }
+        }
+      },
+      "WalletTokenSimulateResponse": {
+        "type": "object",
+        "description": "What the token simulator answers: the issued token, its payment account\nreference and the token row it produced.",
+        "required": [
+          "id",
+          "simulation_type",
+          "simulated",
+          "card_id",
+          "token_requestor_id",
+          "device_type",
+          "token_state",
+          "created_at"
+        ],
+        "properties": {
+          "card_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "device_type": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "payment_account_reference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The payment account reference (PAR): the stable id behind the PAN."
+          },
+          "refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the request was refused, when it was."
+          },
+          "simulated": {
+            "type": "boolean",
+            "description": "Always `true`: the simulator never contacts a real token service\nprovider."
+          },
+          "simulation_type": {
+            "type": "string"
+          },
+          "token_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The stored token row, when one was issued."
+          },
+          "token_reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_requestor_id": {
+            "type": "string"
+          },
+          "token_state": {
+            "type": "string"
+          }
+        }
+      },
       "WidgetButton": {
         "type": "object",
         "description": "A button (submit, cancel, row action, or link).",

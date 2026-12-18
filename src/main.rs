@@ -127,6 +127,8 @@ mod templates;
 mod tips_flows;
 #[allow(dead_code)]
 mod visa_dps;
+#[allow(dead_code)]
+mod wallet_token_simulator;
 
 use utoipa::OpenApi;
 

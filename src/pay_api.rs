@@ -6721,3 +6721,178 @@ mod pay_api_tests {
         assert!(validate_search("payments", &serde_json::json!({})).is_ok());
     }
 }
+
+// ── The device wallet token simulator (SIM-3) ───────────────────────────────
+
+/// One run of the device wallet token simulator: provision a token for a card
+/// into a wallet, or move an issued token through its lifecycle.
+///
+/// The simulator plays the token requestor and the token service provider of
+/// the EMV tokenisation specification. It holds no authority of its own: the
+/// card the request names must belong to the caller's environment and be
+/// active, and the sandbox feature gate must be on.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct WalletTokenSimulateRequest {
+    /// The card the token is for.
+    pub card_id: Uuid,
+    /// The token requestor's identifier (the wallet's own id with the TSP).
+    pub token_requestor_id: String,
+    /// The device the token is provisioned onto: `phone`, `watch`, `tablet`
+    /// or `wearable`.
+    pub device_type: String,
+}
+
+/// What the token simulator answers: the issued token, its payment account
+/// reference and the token row it produced.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WalletTokenSimulateResponse {
+    pub id: Uuid,
+    pub simulation_type: String,
+    /// Always `true`: the simulator never contacts a real token service
+    /// provider.
+    pub simulated: bool,
+    pub card_id: Uuid,
+    /// The stored token row, when one was issued.
+    pub token_id: Option<Uuid>,
+    pub token_requestor_id: String,
+    pub device_type: String,
+    pub token_state: String,
+    pub token_reference: Option<String>,
+    /// The payment account reference (PAR): the stable id behind the PAN.
+    pub payment_account_reference: Option<String>,
+    /// Why the request was refused, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `POST /v1/sandbox/wallet-tokens/simulate` - issue a device wallet token for
+/// a card, under the EMV tokenisation specification.
+///
+/// The simulator issues the token and its payment account reference through
+/// the scripted flow in `wallet_token_simulator`, and records the token
+/// against the card in `payments.card_tokens` (the same row a real token
+/// service provider's issuance produces). A frozen, cancelled or unknown card
+/// is refused: eligibility is the issuer's gate.
+#[utoipa::path(
+    post,
+    path = "/v1/sandbox/wallet-tokens/simulate",
+    request_body = WalletTokenSimulateRequest,
+    responses(
+        (status = 200, description = "The issued token and its payment account reference", body = WalletTokenSimulateResponse),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing bank8:payments:sandbox:write"),
+        (status = 404, description = "Card not found"),
+        (status = 422, description = "The card is not eligible, or the request is malformed"),
+        (status = 503, description = "The sandbox feature gate is off"),
+    ),
+    security(("bank8:payments:sandbox:write" = [])),
+    tag = "sandbox",
+)]
+pub async fn sandbox_simulate_wallet_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WalletTokenSimulateRequest>,
+) -> Result<Json<WalletTokenSimulateResponse>, (StatusCode, String)> {
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
+    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
+    )
+    .await?;
+    let env_id = a.env_id();
+
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, env_id).await;
+
+    // The card must exist in this environment and be active: a frozen,
+    // cancelled or unknown card is not eligible for tokenisation.
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM cards WHERE id = $1 AND env_id = $2")
+            .bind(req.card_id)
+            .bind(env_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(err_db)?;
+    let Some(status) = status else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("card {} not found", req.card_id),
+        ));
+    };
+    let eligible = status == "active";
+
+    // The token's position on the card: a re-provision after a delete is a new
+    // token, never the same reference as the deleted one.
+    let sequence: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM card_tokens WHERE card_id = $1 AND env_id = $2",
+    )
+    .bind(req.card_id)
+    .bind(env_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    let request = crate::wallet_token_simulator::TokenRequest {
+        token_requestor_id: req.token_requestor_id.clone(),
+        device_type: req.device_type.clone(),
+        card_eligible: eligible,
+    };
+    let issued = crate::wallet_token_simulator::issue_token(
+        req.card_id,
+        &request,
+        u32::try_from(sequence).unwrap_or(u32::MAX),
+    );
+
+    let (token_id, token_state) = match (&issued.refusal, &issued.token_reference) {
+        (None, Some(reference)) => {
+            let row = sqlx::query(
+                r#"INSERT INTO card_tokens
+                       (env_id, card_id, token_requestor_id, token_status,
+                        token_reference, device_type)
+                   VALUES ($1, $2, $3, 'active', $4, $5)
+                   RETURNING id"#,
+            )
+            .bind(env_id)
+            .bind(req.card_id)
+            .bind(req.token_requestor_id.trim())
+            .bind(reference)
+            .bind(req.device_type.trim())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(err_db)?;
+            (Some(row.get::<Uuid, _>("id")), "active".to_string())
+        }
+        _ => (None, "refused".to_string()),
+    };
+
+    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
+    let result = serde_json::json!({
+        "card_id": req.card_id,
+        "device_type": req.device_type,
+        "token_reference": issued.token_reference,
+        "payment_account_reference": issued.payment_account_reference,
+        "token_state": token_state,
+        "refusal": issued.refusal,
+    });
+    let id = record_sandbox(&mut conn, env_id, "wallet_token", &input, &result).await?;
+    conn.commit().await.map_err(err_db)?;
+
+    Ok(Json(WalletTokenSimulateResponse {
+        id,
+        simulation_type: "wallet_token".into(),
+        simulated: true,
+        card_id: req.card_id,
+        token_id,
+        token_requestor_id: req.token_requestor_id.trim().to_string(),
+        device_type: req.device_type.trim().to_string(),
+        token_state,
+        token_reference: issued.token_reference,
+        payment_account_reference: issued.payment_account_reference,
+        refusal: issued.refusal,
+        created_at: chrono::Utc::now(),
+    }))
+}

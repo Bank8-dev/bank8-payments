@@ -237,10 +237,12 @@ fn the_customer_notices_hook_into_the_decision_and_the_capture() {
 
     let notices = src("src/notices.rs");
     assert!(
-        notices.contains("pub fn decision_notice(")
-            && notices.contains("pub fn capture_notice(")
-            && notices.contains("pub fn band_change_notice("),
-        "the three notices exist"
+        notices.contains("pub fn decision_notice(") && notices.contains("pub fn capture_notice("),
+        "the decision and the capture notices exist"
+    );
+    assert!(
+        !notices.contains("band_change_notice"),
+        "the band-change wording is the lending engine's: it owns the bands"
     );
     assert!(
         notices.contains("NOTICE_BUDGET") && notices.contains("tokio::time::timeout"),
