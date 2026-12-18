@@ -3144,13 +3144,66 @@ pub async fn update_card_token(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
+    let requested = req
+        .status
+        .as_deref()
+        .unwrap_or("active")
+        .trim()
+        .to_ascii_lowercase();
+    if crate::wallet_token_simulator::TokenState::from_str(&requested).is_none() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "unknown token state '{requested}': expected one of active, suspended, deleted"
+            ),
+        ));
+    }
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut *conn, a.env_id()).await;
-    let updated = sqlx::query(
-        "UPDATE card_tokens SET status = $2, updated_at = now() WHERE id = $1 AND env_id = $3",
+    // The token lifecycle is forward-only (SIM-3): a deleted token is never
+    // reinstated, and a request for the state the token is already in is not
+    // a transition. The current state is read under a row lock so two
+    // concurrent requests cannot both pass the guard.
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT token_status FROM card_tokens WHERE id = $1 AND env_id = $2 FOR UPDATE",
     )
     .bind(id)
-    .bind(req.status.as_deref().unwrap_or("inactive"))
+    .bind(a.env_id())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    let Some(current) = current else {
+        return Err((StatusCode::NOT_FOUND, format!("card token {id} not found")));
+    };
+    if let (Some(from), Some(to)) = (
+        crate::wallet_token_simulator::TokenState::from_str(&current),
+        crate::wallet_token_simulator::TokenState::from_str(&requested),
+    ) {
+        let transition = match to {
+            crate::wallet_token_simulator::TokenState::Suspended => {
+                Some(crate::wallet_token_simulator::TokenTransition::Suspend)
+            }
+            crate::wallet_token_simulator::TokenState::Active => {
+                Some(crate::wallet_token_simulator::TokenTransition::Resume)
+            }
+            crate::wallet_token_simulator::TokenState::Deleted => {
+                Some(crate::wallet_token_simulator::TokenTransition::Delete)
+            }
+        };
+        if let Some(transition) = transition {
+            if from != to && !crate::wallet_token_simulator::transition_is_legal(from, transition) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("illegal token transition: {} -> {}", current, requested),
+                ));
+            }
+        }
+    }
+    let updated = sqlx::query(
+        "UPDATE card_tokens SET token_status = $2, updated_at = now() WHERE id = $1 AND env_id = $3",
+    )
+    .bind(id)
+    .bind(&requested)
     .bind(a.env_id())
     .execute(&mut *conn)
     .await
@@ -3174,12 +3227,12 @@ pub async fn update_card_token(
     )
     .await;
     conn.commit().await.map_err(err_db)?;
-    Ok(Json(serde_json::json!({ "id": id, "status": req.status })))
+    Ok(Json(serde_json::json!({ "id": id, "status": requested })))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateCardTokenRequest {
-    /// PENDING_CREATION | INACTIVE | ACTIVE | SUSPENDED
+    /// `active`, `suspended` or `deleted` (EMV token lifecycle, SIM-3)
     #[serde(default)]
     pub status: Option<String>,
 }
@@ -6003,7 +6056,7 @@ pub async fn get_card_token(
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut *conn, a.env_id()).await;
     let row = sqlx::query(
-        r#"SELECT id, card_id, status, created_at
+        r#"SELECT id, card_id, token_status, token_reference, device_type, created_at
              FROM card_tokens WHERE id = $1 AND env_id = $2"#,
     )
     .bind(id)
@@ -6015,7 +6068,9 @@ pub async fn get_card_token(
     Ok(Json(serde_json::json!({
         "id": row.get::<Uuid, _>("id"),
         "card_id": row.get::<Uuid, _>("card_id"),
-        "status": row.get::<Option<String>, _>("status").unwrap_or_else(|| "inactive".into()),
+        "status": row.get::<String, _>("token_status"),
+        "token_reference": row.get::<Option<String>, _>("token_reference"),
+        "device_type": row.get::<Option<String>, _>("device_type"),
         "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
     })))
 }

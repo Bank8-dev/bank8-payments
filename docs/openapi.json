@@ -13963,7 +13963,7 @@
               "string",
               "null"
             ],
-            "description": "PENDING_CREATION | INACTIVE | ACTIVE | SUSPENDED"
+            "description": "`active`, `suspended` or `deleted` (EMV token lifecycle, SIM-3)"
           }
         }
       },

@@ -300,3 +300,56 @@ fn the_notice_recipient_is_resolved_through_the_declared_cross_schema_grant() {
         "the read stays inside the declared cross-schema grant"
     );
 }
+
+#[test]
+fn the_card_token_lifecycle_is_the_token_simulators_forward_only_rule() {
+    // SIM-3: the token lifecycle the specification defines is the one the
+    // card-token route enforces. The route used to write a `status` column
+    // that does not exist (the column is `token_status`), so no token could
+    // ever move.
+    let api = src("src/pay_api.rs");
+    let start = api
+        .find("pub async fn update_card_token(")
+        .expect("the card token update handler");
+    let rest = &api[start..];
+    let end = rest
+        .find("#[derive(Debug, Deserialize, ToSchema)]\npub struct UpdateCardTokenRequest")
+        .unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("SET token_status = $2"),
+        "the token row's real column is token_status, not status"
+    );
+    assert!(
+        !body.contains("SET status = $2"),
+        "the route must not write a column card_tokens does not have"
+    );
+    assert!(
+        body.contains("transition_is_legal("),
+        "the lifecycle guard is the simulator's own rule"
+    );
+    let get = api
+        .find("pub async fn get_card_token(")
+        .expect("the card token read handler");
+    let rest = &api[get..];
+    assert!(
+        rest[..rest.find("\n}\n").unwrap_or(rest.len())].contains("token_status"),
+        "the read returns the token's real lifecycle column"
+    );
+    // The simulator's transition table is what the spec says it is.
+    use bank8_payments_server::wallet_token_simulator::{
+        transition_is_legal, TokenState, TokenTransition,
+    };
+    assert!(!transition_is_legal(
+        TokenState::Deleted,
+        TokenTransition::Resume
+    ));
+    assert!(!transition_is_legal(
+        TokenState::Deleted,
+        TokenTransition::Suspend
+    ));
+    assert!(!transition_is_legal(
+        TokenState::Deleted,
+        TokenTransition::Delete
+    ));
+}
