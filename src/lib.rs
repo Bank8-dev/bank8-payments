@@ -12,6 +12,7 @@ pub mod auth;
 pub mod authorisation_switch;
 pub mod b8_flows;
 pub mod calendars;
+pub mod card_transaction_simulator;
 pub mod cards;
 pub mod clu;
 pub mod config;

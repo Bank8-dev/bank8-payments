@@ -521,3 +521,57 @@ fn the_outbound_scheme_simulator_acknowledges_in_iso20022() {
         "the simulator route is served"
     );
 }
+
+#[test]
+fn the_iso20022_card_transaction_simulator_emits_caaa_xml_with_a_header() {
+    // SIM-2: the card flows as ISO 20022 caaa XML messages with a business
+    // application header and an ISO 4217 currency.
+    let sim = src("src/card_transaction_simulator.rs");
+    assert!(
+        sim.contains("pub const SIMULATED: bool = true;"),
+        "the module is marked simulated"
+    );
+    assert!(
+        sim.contains("caaa.001.001.09")
+            && sim.contains("caaa.002.001.09")
+            && sim.contains("caaa.003.001.09")
+            && sim.contains("caaa.004.001.09"),
+        "the four caaa message families are defined"
+    );
+    assert!(
+        sim.contains("AppHdr") && sim.contains("BizMsgIdr") && sim.contains("MsgDefIdr"),
+        "every message carries a business application header"
+    );
+    assert!(
+        sim.contains("ISO4217") && sim.contains("minor_units"),
+        "the amount is formatted at the currency's ISO 4217 minor unit"
+    );
+    assert!(
+        sim.contains("pub fn validate_message("),
+        "the simulator carries its own structural validation"
+    );
+    let api = src("src/pay_api.rs");
+    let start = api
+        .find("pub async fn sandbox_simulate_card_iso20022(")
+        .expect("the ISO 20022 card simulator handler");
+    let rest = &api[start..];
+    let end = rest.find("\n/// ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("is_iso4217("),
+        "a currency outside the ISO 4217 list is refused"
+    );
+    assert!(
+        body.contains("sim::validate_message("),
+        "the generated messages are validated"
+    );
+    assert!(
+        body.contains("record_sandbox("),
+        "the simulator records what it scripted"
+    );
+    let server = src("src/server.rs");
+    assert!(
+        server.contains("/v1/sandbox/cards/iso20022/simulate"),
+        "the simulator route is served"
+    );
+}

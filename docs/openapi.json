@@ -7854,6 +7854,55 @@
         ]
       }
     },
+    "/v1/sandbox/cards/iso20022/simulate": {
+      "post": {
+        "tags": [
+          "sandbox"
+        ],
+        "summary": "`POST /v1/sandbox/cards/iso20022/simulate` - play one card authorization\nscene as ISO 20022 `caaa` card transaction messages in XML.",
+        "description": "The simulator builds the `caaa.001` request and the `caaa.002` response with\na business application header, formats the amount at the currency's ISO\n4217 minor unit, and validates each message with the simulator's own\nstructural check. It answers only where the sandbox feature gate is on and\nrecords what it scripted.",
+        "operationId": "sandbox_simulate_card_iso20022",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CardTransactionSimulateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The scripted XML messages and response code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardTransactionSimulateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:sandbox:write"
+          },
+          "422": {
+            "description": "Unknown scene, unknown ISO 4217 currency or a malformed amount"
+          },
+          "503": {
+            "description": "The sandbox feature gate is off"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:sandbox:write": []
+          }
+        ]
+      }
+    },
     "/v1/sandbox/cards/iso8583/simulate": {
       "post": {
         "tags": [
@@ -10172,6 +10221,106 @@
             ]
           },
           "token_status": {
+            "type": "string"
+          }
+        }
+      },
+      "CardTransactionSimulateRequest": {
+        "type": "object",
+        "description": "One run of the ISO 20022 card transaction simulator: a scene carried as\n`caaa` card transaction messages in XML with a business application header.",
+        "required": [
+          "scene",
+          "reference",
+          "pan",
+          "amount",
+          "currency",
+          "acceptor_id"
+        ],
+        "properties": {
+          "acceptor_id": {
+            "type": "string",
+            "description": "The merchant's identifier (the acceptor id)."
+          },
+          "amount": {
+            "type": "string",
+            "description": "The amount, as a decimal string in the currency's major units."
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency's ISO 4217 alphabetic code."
+          },
+          "pan": {
+            "type": "string",
+            "description": "The card's primary account number, as the message carries it."
+          },
+          "partial_amount": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approved amount on a partial approval, when the scene is one."
+          },
+          "reference": {
+            "type": "string",
+            "description": "The acquirer's reference (the end-to-end id)."
+          },
+          "scene": {
+            "type": "string",
+            "description": "The scene to play: `approve`, `partial_approval`,\n`decline_insufficient_availability`, `decline_frozen_card`,\n`decline_lost_card` or `slow_response`."
+          }
+        }
+      },
+      "CardTransactionSimulateResponse": {
+        "type": "object",
+        "description": "What the ISO 20022 card transaction simulator answers: the request and the\nresponse as XML documents, each with its business application header.",
+        "required": [
+          "id",
+          "simulation_type",
+          "simulated",
+          "scene",
+          "request",
+          "response",
+          "response_code",
+          "currency",
+          "reference",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency the amount is in (the ISO 4217 code)."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "request": {
+            "type": "string",
+            "description": "The `caaa.001` acceptor authorisation request (XML)."
+          },
+          "response": {
+            "type": "string",
+            "description": "The `caaa.002` acceptor authorisation response (XML)."
+          },
+          "response_code": {
+            "type": "string",
+            "description": "The response code the response carries (the external code set)."
+          },
+          "scene": {
+            "type": "string"
+          },
+          "simulated": {
+            "type": "boolean",
+            "description": "Always `true`: the simulator never contacts a real network."
+          },
+          "simulation_type": {
             "type": "string"
           }
         }

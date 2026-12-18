@@ -51,6 +51,10 @@ const SIMULATED_MODULES: &[(&str, &str)] = &[
         "scheme_simulator",
         "Outbound scheme simulator (ISO 20022 acknowledgements)",
     ),
+    (
+        "card_transaction_simulator",
+        "ISO 20022 card transaction simulator (caaa messages)",
+    ),
 ];
 
 fn src_dir() -> &'static Path {

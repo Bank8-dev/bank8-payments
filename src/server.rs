@@ -857,6 +857,13 @@ pub fn routes(
             "/v1/sandbox/cards/iso8583/simulate",
             post(crate::pay_api::sandbox_simulate_iso8583),
         )
+        // The ISO 20022 card transaction simulator (SIM-2, DESIGN.md "The ISO
+        // 20022 card transaction simulator"): the same flows as `caaa` XML
+        // messages with a business application header.
+        .route(
+            "/v1/sandbox/cards/iso20022/simulate",
+            post(crate::pay_api::sandbox_simulate_card_iso20022),
+        )
         // The device wallet token simulator (SIM-3, DESIGN.md "The device
         // wallet token simulator"): issues a token and its payment account
         // reference for a card.

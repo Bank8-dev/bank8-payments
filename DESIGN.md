@@ -380,6 +380,32 @@ or a second wallet is a new token with the same payment account reference.
 The token's lifecycle is the simulator's forward-only one (`active`,
 `suspended`, `deleted`), enforced by the card-token update route.
 
+**The ISO 20022 card transaction simulator** (`card_transaction_simulator`,
+SIM-2). The same card flows as the ISO 8583 simulator, carried as ISO 20022
+card transaction messages in XML with a business application header: `caaa.001`
+(acceptor authorisation request), `caaa.002` (the issuer's response),
+`caaa.003` (acceptor completion advice) and `caaa.004` (its response). The
+script is pure and deterministic and is marked `SIMULATED`.
+
+Each document is a valid XML document in the `caaa` card transaction namespace
+with the business application header before the body (message id, message
+definition, creation date, sender and receiver), so a generated message
+carries a valid header and validates structurally. An amount is formatted at
+its currency's ISO 4217 minor unit (two decimals for most codes, zero for JPY,
+three for KWD), and a currency code outside the ISO 4217 list the simulator
+carries is refused rather than formatted at a guessed scale.
+
+The scenes are the ISO 8583 simulator's own: approve and partial approval
+(`000`), decline for insufficient availability (`051`), decline for a frozen
+card (`062`), decline for a lost card (`041`) and a slow response (`091`),
+each answering with the external card transaction response code.
+
+`POST /v1/sandbox/cards/iso20022/simulate` builds the request and response
+documents, validates both with the simulator's own structural check and
+records what it scripted. It answers only where the sandbox feature gate is on
+and behind `bank8:payments:sandbox:write`; the module sits under the exposure
+guard.
+
 **The outbound scheme simulator** (`scheme_simulator`, SIM-6). The simulator
 plays the receiving scheme for a transfer the bank sends out: a domestic
 transfer, a cross-border transfer and a real-time payment. It is pure and

@@ -7333,3 +7333,191 @@ pub async fn sandbox_simulate_scheme(
         created_at: chrono::Utc::now(),
     }))
 }
+
+// ── The ISO 20022 card transaction simulator (SIM-2) ─────────────────────────
+
+/// One run of the ISO 20022 card transaction simulator: a scene carried as
+/// `caaa` card transaction messages in XML with a business application header.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct CardTransactionSimulateRequest {
+    /// The scene to play: `approve`, `partial_approval`,
+    /// `decline_insufficient_availability`, `decline_frozen_card`,
+    /// `decline_lost_card` or `slow_response`.
+    pub scene: String,
+    /// The acquirer's reference (the end-to-end id).
+    pub reference: String,
+    /// The card's primary account number, as the message carries it.
+    pub pan: String,
+    /// The amount, as a decimal string in the currency's major units.
+    pub amount: String,
+    /// The currency's ISO 4217 alphabetic code.
+    pub currency: String,
+    /// The merchant's identifier (the acceptor id).
+    pub acceptor_id: String,
+    /// The approved amount on a partial approval, when the scene is one.
+    #[serde(default)]
+    pub partial_amount: Option<String>,
+}
+
+/// What the ISO 20022 card transaction simulator answers: the request and the
+/// response as XML documents, each with its business application header.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CardTransactionSimulateResponse {
+    pub id: Uuid,
+    pub simulation_type: String,
+    /// Always `true`: the simulator never contacts a real network.
+    pub simulated: bool,
+    pub scene: String,
+    /// The `caaa.001` acceptor authorisation request (XML).
+    pub request: String,
+    /// The `caaa.002` acceptor authorisation response (XML).
+    pub response: String,
+    /// The response code the response carries (the external code set).
+    pub response_code: String,
+    /// The currency the amount is in (the ISO 4217 code).
+    pub currency: String,
+    pub reference: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `POST /v1/sandbox/cards/iso20022/simulate` - play one card authorization
+/// scene as ISO 20022 `caaa` card transaction messages in XML.
+///
+/// The simulator builds the `caaa.001` request and the `caaa.002` response with
+/// a business application header, formats the amount at the currency's ISO
+/// 4217 minor unit, and validates each message with the simulator's own
+/// structural check. It answers only where the sandbox feature gate is on and
+/// records what it scripted.
+#[utoipa::path(
+    post,
+    path = "/v1/sandbox/cards/iso20022/simulate",
+    request_body = CardTransactionSimulateRequest,
+    responses(
+        (status = 200, description = "The scripted XML messages and response code", body = CardTransactionSimulateResponse),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing bank8:payments:sandbox:write"),
+        (status = 422, description = "Unknown scene, unknown ISO 4217 currency or a malformed amount"),
+        (status = 503, description = "The sandbox feature gate is off"),
+    ),
+    security(("bank8:payments:sandbox:write" = [])),
+    tag = "sandbox",
+)]
+pub async fn sandbox_simulate_card_iso20022(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CardTransactionSimulateRequest>,
+) -> Result<Json<CardTransactionSimulateResponse>, (StatusCode, String)> {
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
+    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
+    )
+    .await?;
+
+    use crate::card_transaction_simulator as sim;
+    let scene = sim::Scene::parse(&req.scene).ok_or((
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!(
+            "unknown scene '{}': expected approve, partial_approval, decline_insufficient_availability, decline_frozen_card, decline_lost_card or slow_response",
+            req.scene
+        ),
+    ))?;
+    let currency = req.currency.trim().to_ascii_uppercase();
+    if !sim::is_iso4217(&currency) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("currency '{currency}' is not on the ISO 4217 code list"),
+        ));
+    }
+    if req.reference.trim().is_empty()
+        || req.pan.trim().is_empty()
+        || req.acceptor_id.trim().is_empty()
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a card transaction needs a reference, a card number and an acceptor".into(),
+        ));
+    }
+    if scene == sim::Scene::PartialApproval && req.partial_amount.is_none() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "partial_amount is required for a partial approval".into(),
+        ));
+    }
+    // A synthetic message id: the script carries no clock, so the id is
+    // derived from the reference and the scene.
+    let synthetic_id = |kind: &str| {
+        format!(
+            "{kind}-{}",
+            Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("iso20022|{kind}|{}|{}", req.reference, scene.as_str()).as_bytes()
+            )
+        )
+    };
+    let txn = sim::Transaction {
+        reference: req.reference.trim().to_string(),
+        pan: req.pan.trim().to_string(),
+        amount: req.amount.trim().to_string(),
+        currency: currency.clone(),
+        acceptor_id: req.acceptor_id.trim().to_string(),
+    };
+    let request_header = sim::Header {
+        biz_msg_idr: synthetic_id("req"),
+        msg_def_idr: sim::MSG_DEF_AUTHORISATION_REQUEST.to_string(),
+        cre_dt: "2000-01-01T00:00:00Z".into(),
+        from: "acceptor".into(),
+        to: "issuer".into(),
+    };
+    let response_header = sim::Header {
+        biz_msg_idr: synthetic_id("rsp"),
+        msg_def_idr: sim::MSG_DEF_AUTHORISATION_RESPONSE.to_string(),
+        cre_dt: "2000-01-01T00:00:00Z".into(),
+        from: "issuer".into(),
+        to: "acceptor".into(),
+    };
+    let request_xml = sim::authorisation_request(&request_header, &txn, scene)
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let response_xml =
+        sim::authorisation_response(&response_header, &txn, scene, req.partial_amount.as_deref())
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    sim::validate_message(&request_xml).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    sim::validate_message(&response_xml).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let env_id = a.env_id();
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, env_id).await;
+    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
+    let result = serde_json::json!({
+        "scene": scene.as_str(),
+        "request": request_xml,
+        "response": response_xml,
+        "response_code": scene.response_code(),
+        "currency": currency,
+    });
+    let id = record_sandbox(
+        &mut conn,
+        env_id,
+        "card_transaction_iso20022",
+        &input,
+        &result,
+    )
+    .await?;
+    conn.commit().await.map_err(err_db)?;
+
+    Ok(Json(CardTransactionSimulateResponse {
+        id,
+        simulation_type: "card_transaction_iso20022".into(),
+        simulated: true,
+        scene: scene.as_str().to_string(),
+        request: request_xml,
+        response: response_xml,
+        response_code: scene.response_code().to_string(),
+        currency,
+        reference: req.reference.trim().to_string(),
+        created_at: chrono::Utc::now(),
+    }))
+}
