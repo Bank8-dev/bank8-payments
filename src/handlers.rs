@@ -4523,8 +4523,7 @@ pub async fn get_cardholder(
 
 // ── Cards ──────────────────────────────────────────────────────────────
 
-const CARD_COLUMN_LIST: &str =
-    "id, cardholder_id, card_product_id, pan_last_digits, status, expiry_date, card_type, form_factor, twin_of_card_id, created_at";
+const CARD_COLUMN_LIST: &str = "id, cardholder_id, card_product_id, pan_last_digits, status, expiry_date, card_type, form_factor, twin_of_card_id, account_id, created_at";
 
 fn row_to_card(row: &sqlx::postgres::PgRow) -> CardResponse {
     CardResponse {
@@ -4546,6 +4545,9 @@ fn row_to_card(row: &sqlx::postgres::PgRow) -> CardResponse {
             .try_get::<Option<Uuid>, _>("twin_of_card_id")
             .ok()
             .flatten(),
+        // A card issued before the binding existed reads as unbound, which
+        // is what it is: the debit account arrives on the request.
+        account_id: row.try_get::<Option<Uuid>, _>("account_id").ok().flatten(),
         created_at: row.get("created_at"),
     }
 }
@@ -4563,6 +4565,9 @@ pub struct CardResponse {
     pub form_factor: String,
     /// For a digital twin, the physical card it is the twin of.
     pub twin_of_card_id: Option<Uuid>,
+    /// The customer's own account a debit card is issued against, when the
+    /// issuer bound one. A debit purchase debits this account.
+    pub account_id: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -4580,6 +4585,10 @@ pub struct CreateCardRequest {
     pub expiry_date: Option<String>,
     #[serde(default)]
     pub card_type: Option<String>,
+    /// The customer's own account the card is issued against. Required to
+    /// bind a debit card: the card debits this account on every purchase.
+    #[serde(default)]
+    pub account_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -4698,8 +4707,9 @@ pub async fn create_card(
     let sql = format!(
         r#"INSERT INTO cards
                (env_id, cardholder_id, card_product_id,
-                pan_last_digits, status, expiry_date, card_type, encrypted_pan)
-           VALUES ($1, $2, $3, $4, 'pending_creation', $5, $6, $7)
+                pan_last_digits, status, expiry_date, card_type, encrypted_pan,
+                account_id)
+           VALUES ($1, $2, $3, $4, 'pending_creation', $5, $6, $7, $8)
            RETURNING {CARD_COLUMN_LIST}"#
     );
     let row = sqlx::query(&sql)
@@ -4710,6 +4720,7 @@ pub async fn create_card(
         .bind(req.expiry_date.as_deref())
         .bind(card_type)
         .bind(encrypted_pan.as_deref())
+        .bind(req.account_id)
         .fetch_one(&mut *conn)
         .await
         .map_err(err_db)?;

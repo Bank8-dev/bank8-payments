@@ -349,6 +349,12 @@ pub struct CardFacts {
     /// debit path reads the funding policy a product declares out of it; a
     /// product that declares none leaves a short account short.
     pub configuration: Option<serde_json::Value>,
+    /// The account the card was issued against (`cards.account_id`), when the
+    /// issuer bound one. A debit card is bound to the customer's own account
+    /// at issuance, so a debit purchase debits THAT account and refuses a
+    /// purchase that names another; a card with no binding keeps the legacy
+    /// per-request account.
+    pub account_id: Option<Uuid>,
 }
 
 // ── The rules, as pure functions ───────────────────────────────────────────

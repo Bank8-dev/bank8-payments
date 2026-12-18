@@ -279,6 +279,13 @@ branch applies them:
    `idempotency_key` are derived from the network reference.
 5. **A debit card has no credit line.** `line_id` is optional on the
    request; the debit path ignores it.
+6. **A debit card is issued against the customer's account.** The card
+   carries `account_id` (`cards.account_id`, a value reference to the ledger
+   account, never an FK). When the card is bound, a purchase debits THAT
+   account; a request naming a different `account_id` is refused
+   (`invalid_request`), never redirected to someone else's money. A card
+   issued before the binding existed carries no `account_id` and keeps the
+   per-request account.
 
 The switch workload (`bank8-payments-switch`) holds the two ledger
 scopes the debit path needs: `bank8:ledger:holds:read` (availability)

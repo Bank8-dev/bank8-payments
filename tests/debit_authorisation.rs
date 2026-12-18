@@ -204,3 +204,85 @@ fn the_switch_grants_the_debit_path_its_ledger_scopes() {
         "the top-up reads the effective rate and funding places"
     );
 }
+
+/// The `run` function's debit branch, as source text (from the `is_debit_product`
+/// check to the credit-engine ask).
+fn run_debit_branch_src() -> String {
+    let text = handler_src();
+    let start = text
+        .find("if switch::is_debit_product(card.product_type.as_deref())")
+        .expect("the debit branch");
+    let rest = &text[start..];
+    let end = rest
+        .find("let Some(http) = state.config.switch_http.clone()")
+        .expect("the end of the debit branch");
+    rest[..end].to_string()
+}
+
+#[test]
+fn a_debit_purchase_must_name_the_cards_own_account() {
+    // A debit card is issued bound to the customer's account (BRD-22): the
+    // purchase debits the card's own account, and a request naming a
+    // different account is refused, never redirected to someone else's money.
+    let body = run_debit_branch_src();
+    assert!(
+        body.contains("card.account_id"),
+        "the debit path reads the card's bound account"
+    );
+    assert!(
+        body.contains("bound != req.account_id"),
+        "a purchase naming another account is refused"
+    );
+    assert!(
+        body.contains("DeclineReason::InvalidRequest"),
+        "the refusal is a decline, not a redirect"
+    );
+}
+
+#[test]
+fn an_unbound_debit_card_keeps_the_per_request_account() {
+    // A card issued before the binding existed (account_id NULL) has no bound
+    // account, so it keeps the per-request account rather than refusing every
+    // purchase.
+    let body = run_debit_branch_src();
+    assert!(
+        body.contains("if let Some(bound) = card.account_id"),
+        "only a bound card enforces the binding"
+    );
+}
+
+#[test]
+fn the_card_schema_carries_the_account_binding() {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/init.sql"),
+    )
+    .expect("sql/init.sql");
+    assert!(
+        text.contains("ADD COLUMN IF NOT EXISTS account_id UUID"),
+        "the cards schema carries the bound account"
+    );
+    let handlers = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers.rs"),
+    )
+    .expect("handlers.rs");
+    assert!(
+        handlers.contains("encrypted_pan,\n                account_id)"),
+        "the card insert writes the binding"
+    );
+}
+
+#[test]
+fn the_card_response_exposes_the_bound_account() {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers.rs"),
+    )
+    .expect("handlers.rs");
+    assert!(
+        text.contains("pub account_id: Option<Uuid>"),
+        "the card response names the bound account"
+    );
+    assert!(
+        text.contains("account_id, created_at"),
+        "the column list reads the bound account"
+    );
+}

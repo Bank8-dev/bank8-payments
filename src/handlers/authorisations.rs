@@ -663,7 +663,7 @@ async fn load_card(
 ) -> Result<Option<CardFacts>, (StatusCode, String)> {
     let row = sqlx::query(
         r#"SELECT c.id, c.cardholder_id, c.status, cp.type AS product_type,
-                  cp.configuration AS configuration
+                  cp.configuration AS configuration, c.account_id AS account_id
              FROM cards c
              LEFT JOIN card_products cp ON cp.id = c.card_product_id
             WHERE c.id = $1"#,
@@ -678,6 +678,7 @@ async fn load_card(
         status: r.get("status"),
         product_type: r.get("product_type"),
         configuration: r.get("configuration"),
+        account_id: r.try_get::<Option<Uuid>, _>("account_id").ok().flatten(),
     }))
 }
 
@@ -723,6 +724,7 @@ async fn run(
                 status: String::new(),
                 product_type: None,
                 configuration: None,
+                account_id: None,
             },
         });
     }
@@ -754,6 +756,25 @@ async fn run(
     // debits the customer's own account and approves on the spot. It never
     // asks the credit engine and never places a hold against a line.
     if switch::is_debit_product(card.product_type.as_deref()) {
+        // A debit card issued against an account is bound to THAT account
+        // (cards.account_id): the purchase debits the card's own account and
+        // a request naming a different account is refused, never redirected to
+        // someone else's money. A card issued before the binding existed keeps
+        // the per-request account.
+        if let Some(bound) = card.account_id {
+            if bound != req.account_id {
+                tracing::warn!(
+                    card_id = %card.card_id,
+                    bound = %bound,
+                    requested = %req.account_id,
+                    "debit purchase names an account other than the card's own"
+                );
+                return Ok(Outcome::Recorded {
+                    answer: decline(DeclineReason::InvalidRequest),
+                    card,
+                });
+            }
+        }
         // A product that declares a funding policy tops a short account up
         // from the customer's own places before it debits; a product that
         // declares none leaves a short account short (the plain debit path).

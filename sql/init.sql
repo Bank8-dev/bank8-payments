@@ -297,6 +297,15 @@ ALTER TABLE payments.cards
 ALTER TABLE payments.cards
     ADD COLUMN IF NOT EXISTS twin_of_card_id UUID REFERENCES payments.cards(id);
 
+-- The customer's OWN account a card is issued against (DESIGN.md "The debit
+-- rail"). A debit card is issued bound to the account a purchase is debited
+-- from; the binding is issuer-side configuration recorded at issuance, not a
+-- per-request choice, so a debit purchase debits the card's own account and
+-- an account that is not the card's is refused. Cross-service identity is by
+-- value: the ledger account id, held by value like `line_id`, never an FK.
+ALTER TABLE payments.cards
+    ADD COLUMN IF NOT EXISTS account_id UUID;
+
 -- One physical card has at most ONE digital twin. The partial index admits
 -- any number of physical and standalone digital cards, and admits NULL
 -- (a card that is not a twin).
