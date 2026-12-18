@@ -6951,3 +6951,202 @@ pub async fn sandbox_simulate_wallet_token(
         created_at: chrono::Utc::now(),
     }))
 }
+
+// ── Device wallet provisioning (BRD-11) ─────────────────────────────────────
+
+/// Offer a card to a device wallet: the body of
+/// `POST /v1/cards/{id}/wallet-tokens`.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct ProvisionWalletTokenRequest {
+    /// The token requestor's identifier (the wallet's own id with the token
+    /// service provider).
+    pub token_requestor_id: String,
+    /// The device the card is provisioned onto: `phone`, `watch`, `tablet` or
+    /// `wearable`.
+    pub device_type: String,
+    /// The token service provider's token reference for the issued token,
+    /// when the provider is a live one. Omitted, the service's own
+    /// tokenisation simulator stands in and derives the reference from the
+    /// card and the requestor.
+    #[serde(default)]
+    pub token_reference: Option<String>,
+}
+
+/// A wallet token as the customer sees it: the card, the wallet it is on and
+/// the token reference the device stores.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WalletTokenResponse {
+    pub id: Uuid,
+    pub card_id: Uuid,
+    pub token_requestor_id: String,
+    pub device_type: String,
+    pub token_status: String,
+    pub token_reference: Option<String>,
+    /// The payment account reference (PAR): the stable id behind the card's
+    /// number that every token for the card shares.
+    pub payment_account_reference: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `POST /v1/cards/{id}/wallet-tokens` - offer a card to a device wallet and
+/// record the token against the card (BRD-11).
+///
+/// The card must be the caller's own and active: a frozen, cancelled or
+/// unknown card is refused. The token is recorded in `payments.card_tokens`
+/// (the same row the simulator's issuance produces) with the wallet, the
+/// device and the token reference, and the card's `card_token_id` points at
+/// the token provisioned onto the device.
+///
+/// The card number is never returned: the device stores the TOKEN, and the
+/// token's reference is a surrogate the network resolves to the card at
+/// authorisation time.
+#[utoipa::path(
+    post,
+    path = "/v1/cards/{id}/wallet-tokens",
+    request_body = ProvisionWalletTokenRequest,
+    params(("id" = Uuid, Path, description = "The card")),
+    responses(
+        (status = 200, description = "The token provisioned onto the device", body = WalletTokenResponse),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing bank8:payments:cards:write"),
+        (status = 404, description = "Card not found"),
+        (status = 409, description = "The card is not active"),
+        (status = 422, description = "The wallet request is malformed"),
+    ),
+    security(("bank8:payments:cards:write" = [])),
+    tag = "cards",
+)]
+pub async fn provision_wallet_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ProvisionWalletTokenRequest>,
+) -> Result<Json<WalletTokenResponse>, (StatusCode, String)> {
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
+    auth::require_feature(&state.config, crate::config::FeatureGate::Cards)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
+    )
+    .await?;
+    let env_id = a.env_id();
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, env_id).await;
+
+    // The card must be the caller's own.
+    crate::handlers::require_own_card(&mut conn, &a, id).await?;
+
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM cards WHERE id = $1 AND env_id = $2")
+            .bind(id)
+            .bind(env_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(err_db)?;
+    let Some(status) = status else {
+        return Err((StatusCode::NOT_FOUND, format!("card {id} not found")));
+    };
+    if status != "active" {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("card {id} is '{status}': only an active card can be offered to a wallet"),
+        ));
+    }
+
+    // The token's position on the card: a re-provision after a delete or a
+    // second wallet is a new token, never the same reference as the old one.
+    let sequence: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM card_tokens WHERE card_id = $1 AND env_id = $2",
+    )
+    .bind(id)
+    .bind(env_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    let request = crate::wallet_token_simulator::TokenRequest {
+        token_requestor_id: req.token_requestor_id.clone(),
+        device_type: req.device_type.clone(),
+        card_eligible: true,
+    };
+    let issued = crate::wallet_token_simulator::issue_token(
+        id,
+        &request,
+        u32::try_from(sequence).unwrap_or(u32::MAX),
+    );
+    let Some(derived_reference) = issued.token_reference.clone() else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            issued
+                .refusal
+                .unwrap_or_else(|| "the wallet request is malformed".into()),
+        ));
+    };
+    // A live token service provider's reference wins over the simulator's
+    // derived one: the device stores the token the provider issued.
+    let reference = req
+        .token_reference
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(derived_reference);
+
+    let row = sqlx::query(
+        r#"INSERT INTO card_tokens
+               (env_id, card_id, token_requestor_id, token_status,
+                token_reference, device_type)
+           VALUES ($1, $2, $3, 'active', $4, $5)
+           RETURNING id, created_at"#,
+    )
+    .bind(env_id)
+    .bind(id)
+    .bind(req.token_requestor_id.trim())
+    .bind(&reference)
+    .bind(req.device_type.trim())
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(err_db)?;
+    let token_id: Uuid = row.get("id");
+    let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
+
+    // The card points at the token provisioned onto the device.
+    sqlx::query(
+        "UPDATE cards SET card_token_id = $2, updated_at = now() WHERE id = $1 AND env_id = $3",
+    )
+    .bind(id)
+    .bind(token_id)
+    .bind(env_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(err_db)?;
+
+    let _ = event_streaming::emit_event_tx(
+        &mut *conn,
+        env_id,
+        ResourceType::Card,
+        &id.to_string(),
+        "token_provisioned",
+        None,
+        None,
+        event_streaming::PublisherIdentity::from_parts(
+            bearer_token_of(&headers),
+            Some(a.subject().to_string()),
+        ),
+    )
+    .await;
+    conn.commit().await.map_err(err_db)?;
+
+    Ok(Json(WalletTokenResponse {
+        id: token_id,
+        card_id: id,
+        token_requestor_id: req.token_requestor_id.trim().to_string(),
+        device_type: req.device_type.trim().to_string(),
+        token_status: "active".into(),
+        token_reference: Some(reference),
+        payment_account_reference: issued.payment_account_reference,
+        created_at,
+    }))
+}

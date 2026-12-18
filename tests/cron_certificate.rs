@@ -353,3 +353,56 @@ fn the_card_token_lifecycle_is_the_token_simulators_forward_only_rule() {
         TokenTransition::Delete
     ));
 }
+
+#[test]
+fn a_card_can_be_offered_to_a_device_wallet_and_the_token_recorded() {
+    // BRD-11: the provisioning route binds the card to the caller, refuses a
+    // card that is not active, records the token against the card and points
+    // the card at it. The number is never returned.
+    let api = src("src/pay_api.rs");
+    let start = api
+        .find("pub async fn provision_wallet_token(")
+        .expect("the wallet provisioning handler");
+    let rest = &api[start..];
+    let end = rest.find("\n/// ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("require_own_card("),
+        "the card must be the caller's own"
+    );
+    assert!(
+        body.contains("only an active card can be offered to a wallet"),
+        "a frozen or cancelled card is refused"
+    );
+    assert!(
+        body.contains("INSERT INTO card_tokens"),
+        "the token is recorded against the card"
+    );
+    assert!(
+        body.contains("UPDATE cards SET card_token_id"),
+        "the card points at the token provisioned onto the device"
+    );
+    assert!(
+        body.contains("token_provisioned"),
+        "the provisioning emits its event"
+    );
+    assert!(
+        body.contains("wallet_token_simulator::issue_token("),
+        "the token reference and PAR come from the tokenisation script"
+    );
+    assert!(
+        !body.contains("encrypted_pan"),
+        "the card number is never returned to the wallet"
+    );
+
+    let server = src("src/server.rs");
+    assert!(
+        server.contains("/v1/cards/{id}/wallet-tokens"),
+        "the provisioning route is served"
+    );
+    let openapi = src("src/openapi.rs");
+    assert!(
+        openapi.contains("pay_api::provision_wallet_token"),
+        "the route is in the published contract"
+    );
+}

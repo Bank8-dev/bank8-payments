@@ -150,6 +150,7 @@ use crate::templates;
         pay_api::update_cardholder,
         pay_api::list_cardholder_cards,
         pay_api::get_card_token,
+        pay_api::provision_wallet_token,
         pay_api::update_card_token,
         pay_api::update_3ds_record,
         pay_api::set_card_profile,

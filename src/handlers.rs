@@ -153,7 +153,7 @@ fn cards_env_wide(auth: &crate::auth::AuthContext) -> bool {
 ///
 /// The answer to "someone else's card" is NOT FOUND, not FORBIDDEN: a
 /// forbidden answer confirms the card exists, which is itself a disclosure.
-async fn require_own_card(
+pub(crate) async fn require_own_card(
     conn: &mut sqlx::PgConnection,
     auth: &crate::auth::AuthContext,
     card_id: Uuid,

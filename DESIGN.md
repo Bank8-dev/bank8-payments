@@ -361,6 +361,25 @@ funds, decline for a frozen card and a slow response. It is marked
 `SIMULATED` and sits under the exposure guard like the ISO 8583
 simulator.
 
+**Device wallet provisioning.** `POST /v1/cards/{id}/wallet-tokens` offers
+a card to a device wallet and records the token against the card (BRD-11).
+The card must be the caller's own and active: a frozen, cancelled, unknown or
+someone else's card is refused (not found for another customer's, as every
+card read is). The token row lands in `payments.card_tokens` with the wallet,
+the device kind and the token reference, the card's `card_token_id` points
+at the token provisioned onto the device, and `token_provisioned` is emitted
+on the same transaction.
+
+The card number is never returned: the device stores the token, and the
+token reference is the surrogate the network resolves to the card at
+authorisation time. A live token service provider's `token_reference`
+wins when the caller supplies one; otherwise the service's own tokenisation
+simulator (`wallet_token_simulator`, SIM-3) derives the reference from the
+card, the requestor and the token's position on the card, so a re-provision
+or a second wallet is a new token with the same payment account reference.
+The token's lifecycle is the simulator's forward-only one (`active`,
+`suspended`, `deleted`), enforced by the card-token update route.
+
 **The device wallet token simulator** (`wallet_token_simulator`). The
 simulator plays the two outside parties of EMV payment tokenisation: the
 token requestor (the wallet on the device, asking for a token) and the

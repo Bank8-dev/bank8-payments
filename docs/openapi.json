@@ -3627,6 +3627,70 @@
         "security": []
       }
     },
+    "/v1/cards/{id}/wallet-tokens": {
+      "post": {
+        "tags": [
+          "cards"
+        ],
+        "summary": "`POST /v1/cards/{id}/wallet-tokens` - offer a card to a device wallet and\nrecord the token against the card (BRD-11).",
+        "description": "The card must be the caller's own and active: a frozen, cancelled or\nunknown card is refused. The token is recorded in `payments.card_tokens`\n(the same row the simulator's issuance produces) with the wallet, the\ndevice and the token reference, and the card's `card_token_id` points at\nthe token provisioned onto the device.\n\nThe card number is never returned: the device stores the TOKEN, and the\ntoken's reference is a surrogate the network resolves to the card at\nauthorisation time.",
+        "operationId": "provision_wallet_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The card",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProvisionWalletTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The token provisioned onto the device",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WalletTokenResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:cards:write"
+          },
+          "404": {
+            "description": "Card not found"
+          },
+          "409": {
+            "description": "The card is not active"
+          },
+          "422": {
+            "description": "The wallet request is malformed"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:cards:write": []
+          }
+        ]
+      }
+    },
     "/v1/config-packs": {
       "get": {
         "tags": [
@@ -12526,6 +12590,31 @@
           }
         }
       },
+      "ProvisionWalletTokenRequest": {
+        "type": "object",
+        "description": "Offer a card to a device wallet: the body of\n`POST /v1/cards/{id}/wallet-tokens`.",
+        "required": [
+          "token_requestor_id",
+          "device_type"
+        ],
+        "properties": {
+          "device_type": {
+            "type": "string",
+            "description": "The device the card is provisioned onto: `phone`, `watch`, `tablet` or\n`wearable`."
+          },
+          "token_reference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The token service provider's token reference for the issued token,\nwhen the provider is a live one. Omitted, the service's own\ntokenisation simulator stands in and derives the reference from the\ncard and the requestor."
+          },
+          "token_requestor_id": {
+            "type": "string",
+            "description": "The token requestor's identifier (the wallet's own id with the token\nservice provider)."
+          }
+        }
+      },
       "ProxyBackResponse": {
         "type": "object",
         "required": [
@@ -14077,6 +14166,54 @@
         }
       },
       "Value": {},
+      "WalletTokenResponse": {
+        "type": "object",
+        "description": "A wallet token as the customer sees it: the card, the wallet it is on and\nthe token reference the device stores.",
+        "required": [
+          "id",
+          "card_id",
+          "token_requestor_id",
+          "device_type",
+          "token_status",
+          "created_at"
+        ],
+        "properties": {
+          "card_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "device_type": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "payment_account_reference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The payment account reference (PAR): the stable id behind the card's\nnumber that every token for the card shares."
+          },
+          "token_reference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_requestor_id": {
+            "type": "string"
+          },
+          "token_status": {
+            "type": "string"
+          }
+        }
+      },
       "WalletTokenSimulateRequest": {
         "type": "object",
         "description": "One run of the device wallet token simulator: provision a token for a card\ninto a wallet, or move an issued token through its lifecycle.\n\nThe simulator plays the token requestor and the token service provider of\nthe EMV tokenisation specification. It holds no authority of its own: the\ncard the request names must belong to the caller's environment and be\nactive, and the sandbox feature gate must be on.",

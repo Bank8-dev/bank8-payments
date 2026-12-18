@@ -797,6 +797,12 @@ pub fn routes(
             "/v1/cards/card-tokens/{id}",
             get(crate::pay_api::get_card_token).put(crate::pay_api::update_card_token),
         )
+        // BRD-11: offer a card to a device wallet and record the token
+        // against the card (DESIGN.md "Device wallet provisioning").
+        .route(
+            "/v1/cards/{id}/wallet-tokens",
+            post(crate::pay_api::provision_wallet_token),
+        )
         .route(
             "/v1/cards/3ds-records/{id}",
             put(crate::pay_api::update_3ds_record),
