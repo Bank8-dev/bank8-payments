@@ -285,6 +285,38 @@ scopes the debit path needs: `bank8:ledger:holds:read` (availability)
 and `bank8:ledger:postings:write` (the debit posting), in addition to
 `bank8:ledger:holds:write` for the credit hold.
 
+**The just-in-time top-up.** A card product may declare a funding policy in
+its `configuration` (`{"funding": {"order": "least_yield_first"}}`): when
+the debit account cannot cover a purchase, the switch asks the ledger which
+of the customer's own places can fund the shortfall and tops the account up
+before it debits. The POLICY is data on the product, never the switch's
+opinion: a product that declares none leaves a short account short (the
+plain debit declines). The switch never chooses the rate order; the ledger
+owns the ordering (`GET /v1/accounts/{id}/funding-places`). Rules:
+
+1. **The product decides whether and in which direction.** `funding_policy`
+   reads the policy from the product; the order is `least_yield_first` (take
+   from where the money earns least) or `most_yield_first`; an unreadable
+   policy is refused, never a guessed direction.
+2. **The top-up and the debit are one ledger batch.** The legs move money
+   from each source to the debit account (`TRANSFER_OUT`) and the debit
+   moves the purchase on (`WITHDRAWAL`), in ONE `POST /v1/postings` request:
+   the ledger applies the batch atomically, so both land or neither does.
+   The batch keeps the network reference as its idempotency key.
+3. **A partial cover is not a top-up.** `plan_top_up` accepts only legs that
+   cover the shortfall IN FULL; if the places cannot cover it the purchase
+   declines with `insufficient_funds`, never a debit against a still-short
+   account.
+4. **A top-up is never a credit decision.** It moves the customer's own
+   money between their own accounts: no decision, no certificate, no hold.
+5. **A ledger that cannot answer declines.** An unreachable funding read is
+   `debit_not_posted`, never an approval on a guessed top-up.
+
+The switch grant therefore carries `bank8:ledger:accounts:read` (the
+account row security admits an m2m reader with it) and
+`bank8:ledger:balances:read` (the rate and funding-place reads are gated on
+it), beside the holds and postings scopes.
+
 **Reconciliation: the unsynced hold and the owed draw.** The switch
 answers the network inside a deadline, so two things are left for a
 later pass rather than failing the answer. An approval whose hold the

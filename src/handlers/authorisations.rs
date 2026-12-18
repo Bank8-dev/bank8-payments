@@ -250,24 +250,289 @@ async fn debit_purchase(
 
     // The debit posted: approved, with no credit decision and no hold.
     Ok(Outcome::Recorded {
-        answer: AuthorisationAnswer {
-            id: Uuid::nil(),
-            external_ref: req.external_ref.trim().to_string(),
-            card_id: req.card_id,
-            outcome: "approved".into(),
-            response_code: switch::response_code::APPROVED.into(),
-            decline_reason: None,
-            amount: req.amount,
-            approved_amount: req.amount,
-            denomination: req.denomination.clone(),
-            decision_id: None,
-            certificate_id: None,
-            hold_id: None,
-            latency_ms: 0,
-            hold_synced: Some(false),
-        },
+        answer: approved_answer(req),
         card: card.clone(),
     })
+}
+
+/// The approval answer for a debit that posted (no decision, no hold).
+fn approved_answer(req: &AuthorisationRequest) -> AuthorisationAnswer {
+    AuthorisationAnswer {
+        id: Uuid::nil(),
+        external_ref: req.external_ref.trim().to_string(),
+        card_id: req.card_id,
+        outcome: "approved".into(),
+        response_code: switch::response_code::APPROVED.into(),
+        decline_reason: None,
+        amount: req.amount,
+        approved_amount: req.amount,
+        denomination: req.denomination.clone(),
+        decision_id: None,
+        certificate_id: None,
+        hold_id: None,
+        latency_ms: 0,
+        hold_synced: Some(false),
+    }
+}
+
+/// The debit path WITH a just-in-time top-up (DESIGN.md "The debit rail").
+///
+/// A card product may declare a funding policy: when its debit account is
+/// short of a purchase, the switch asks the ledger which of the customer's
+/// own places can fund the shortfall, in the order the product names, and
+/// posts the top-up legs and the debit in ONE ledger batch. The product
+/// decides whether a top-up happens at all, and in which direction; the
+/// ledger owns the ordering and the rate rules; the switch owns neither.
+///
+/// If the places cannot cover the shortfall the purchase declines with
+/// `insufficient_funds`: a partial top-up is not a top-up, and an account
+/// still short cannot be debited.
+async fn debit_purchase_with_top_up(
+    state: &AppState,
+    env_id: Uuid,
+    req: &AuthorisationRequest,
+    card: &CardFacts,
+    policy: &switch::FundingPolicy,
+    settlement_account: Uuid,
+    deadline: &switch::Deadline,
+    decline: &impl Fn(DeclineReason) -> AuthorisationAnswer,
+) -> Result<Outcome, (StatusCode, String)> {
+    let Some(http) = state.config.switch_http.clone() else {
+        return Ok(Outcome::Recorded {
+            answer: decline(DeclineReason::DebitNotPosted),
+            card: card.clone(),
+        });
+    };
+    let available = match deadline.remaining() {
+        Some(budget) => {
+            match ask_availability(&http, state, env_id, req.account_id, req, budget).await {
+                Some(Ok(b)) => b,
+                Some(Err(_)) | None => {
+                    return Ok(Outcome::Recorded {
+                        answer: decline(DeclineReason::DebitNotPosted),
+                        card: card.clone(),
+                    })
+                }
+            }
+        }
+        None => {
+            return Ok(Outcome::Recorded {
+                answer: decline(DeclineReason::DebitNotPosted),
+                card: card.clone(),
+            })
+        }
+    };
+    let shortfall = match switch::shortfall(req.amount, available) {
+        Ok(s) => s,
+        Err(reason) => {
+            return Ok(Outcome::Recorded {
+                answer: decline(reason),
+                card: card.clone(),
+            })
+        }
+    };
+    // The account covers the purchase: no top-up, the plain debit.
+    if shortfall <= Decimal::ZERO {
+        let posted = match deadline.remaining() {
+            Some(budget) => post_debit(&http, state, env_id, req, settlement_account, budget).await,
+            None => false,
+        };
+        if !posted {
+            return Ok(Outcome::Recorded {
+                answer: decline(DeclineReason::DebitNotPosted),
+                card: card.clone(),
+            });
+        }
+        return Ok(Outcome::Recorded {
+            answer: approved_answer(req),
+            card: card.clone(),
+        });
+    }
+
+    // Ask the ledger where the shortfall may come from, in the product's
+    // order. A ledger that cannot answer declines: a top-up approved on a
+    // guess is money that does not exist.
+    let fetched = match deadline.remaining() {
+        Some(budget) => {
+            ask_funding_legs(&http, state, env_id, req, policy, shortfall, budget).await
+        }
+        None => None,
+    };
+    let legs = match fetched {
+        Some(Ok(l)) => l,
+        Some(Err(_)) | None => {
+            return Ok(Outcome::Recorded {
+                answer: decline(DeclineReason::DebitNotPosted),
+                card: card.clone(),
+            })
+        }
+    };
+    let plan = match switch::plan_top_up(shortfall, legs) {
+        Ok(p) => p,
+        Err(reason) => {
+            return Ok(Outcome::Recorded {
+                answer: decline(reason),
+                card: card.clone(),
+            })
+        }
+    };
+    let switch::TopUpPlan::Funded { legs, .. } = plan else {
+        // No shortfall after all: post the plain debit.
+        let posted = match deadline.remaining() {
+            Some(budget) => post_debit(&http, state, env_id, req, settlement_account, budget).await,
+            None => false,
+        };
+        if !posted {
+            return Ok(Outcome::Recorded {
+                answer: decline(DeclineReason::DebitNotPosted),
+                card: card.clone(),
+            });
+        }
+        return Ok(Outcome::Recorded {
+            answer: approved_answer(req),
+            card: card.clone(),
+        });
+    };
+
+    // One batch: the top-up legs (source -> the debit account) and the debit
+    // (the debit account -> the merchant's settlement account). The ledger
+    // validates each leg against its source's own rules and applies the whole
+    // batch atomically, so the top-up and the debit either both land or
+    // neither does.
+    let posted = match deadline.remaining() {
+        Some(budget) => {
+            post_debit_with_top_up(&http, state, env_id, req, settlement_account, &legs, budget)
+                .await
+        }
+        None => false,
+    };
+    if !posted {
+        return Ok(Outcome::Recorded {
+            answer: decline(DeclineReason::DebitNotPosted),
+            card: card.clone(),
+        });
+    }
+
+    Ok(Outcome::Recorded {
+        answer: approved_answer(req),
+        card: card.clone(),
+    })
+}
+
+/// Ask the ledger where a shortfall may come from, in the product's order.
+///
+/// `GET /v1/accounts/{id}/funding-places?order=...&shortfall=...` answers the
+/// customer's own places ranked by the order the product names, plus the legs
+/// that cover the shortfall. The ledger owns the rate rules; the switch never
+/// re-orders.
+async fn ask_funding_legs(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    req: &AuthorisationRequest,
+    policy: &switch::FundingPolicy,
+    shortfall: Decimal,
+    budget: Duration,
+) -> Option<Result<Vec<switch::TopUpLeg>, String>> {
+    let mut url = format!(
+        "{}/v1/accounts/{}/funding-places?order={}&shortfall={}",
+        state.config.ledger_url.trim_end_matches('/'),
+        req.account_id,
+        policy.order,
+        shortfall
+    );
+    if let Some(hours) = policy.max_rate_age_hours {
+        url.push_str(&format!("&max_rate_age_hours={hours}"));
+    }
+    let request = http.get(&url);
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    match tokio::time::timeout(budget, request.send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => {
+            let v: serde_json::Value = resp.json().await.unwrap_or_default();
+            let legs: Vec<switch::TopUpLeg> = v
+                .get("legs")
+                .and_then(|l| l.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| {
+                            let account_id = l
+                                .get("account_id")
+                                .and_then(|a| a.as_str())
+                                .and_then(|s| Uuid::parse_str(s).ok())?;
+                            let amount = l.get("amount").and_then(|a| {
+                                a.as_str()
+                                    .and_then(|s| s.parse::<Decimal>().ok())
+                                    .or_else(|| a.as_f64().and_then(|f| Decimal::try_from(f).ok()))
+                            })?;
+                            Some(switch::TopUpLeg { account_id, amount })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(Ok(legs))
+        }
+        Ok(Ok(resp)) => Some(Err(format!(
+            "ledger refused the funding places read: {}",
+            resp.status()
+        ))),
+        Ok(Err(e)) => Some(Err(format!("ledger unreachable: {e}"))),
+        Err(_elapsed) => None,
+    }
+}
+
+/// Post the top-up legs and the debit in one ledger batch.
+///
+/// The legs move money from each source to the debit account; the debit moves
+/// the purchase from the debit account to the acquirer's settlement account.
+/// The ledger applies the batch atomically, so the top-up and the debit either
+/// both land or neither does.
+async fn post_debit_with_top_up(
+    http: &reqwest::Client,
+    state: &AppState,
+    env_id: Uuid,
+    req: &AuthorisationRequest,
+    settlement_account: Uuid,
+    legs: &[switch::TopUpLeg],
+    budget: Duration,
+) -> bool {
+    let url = format!(
+        "{}/v1/postings",
+        state.config.ledger_url.trim_end_matches('/')
+    );
+    let reference = req.external_ref.trim();
+    let mut instructions: Vec<serde_json::Value> = legs
+        .iter()
+        .map(|leg| {
+            serde_json::json!({
+                "instruction_type": "TRANSFER_OUT",
+                "debit_account": leg.account_id,
+                "credit_account": req.account_id,
+                "amount": leg.amount.to_string(),
+                "denomination": req.denomination,
+                "description": "just-in-time funding top-up",
+            })
+        })
+        .collect();
+    instructions.push(serde_json::json!({
+        "instruction_type": "WITHDRAWAL",
+        "debit_account": req.account_id,
+        "credit_account": settlement_account,
+        "amount": req.amount.to_string(),
+        "denomination": req.denomination,
+        "description": req.merchant.as_deref().unwrap_or("card purchase"),
+    }));
+    let body = serde_json::json!({
+        "batch_id": format!("payments-debit-{reference}"),
+        "idempotency_key": format!("card-debit:{reference}"),
+        "dry_run": false,
+        "instructions": instructions,
+    });
+    let request = http.post(&url).json(&body);
+    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    match tokio::time::timeout(budget, request.send()).await {
+        Ok(Ok(resp)) => resp.status().is_success() || resp.status() == StatusCode::CONFLICT,
+        Ok(Err(_)) | Err(_) => false,
+    }
 }
 
 /// Read the ledger's availability for the customer's own account.
@@ -397,7 +662,8 @@ async fn load_card(
     card_id: Uuid,
 ) -> Result<Option<CardFacts>, (StatusCode, String)> {
     let row = sqlx::query(
-        r#"SELECT c.id, c.cardholder_id, c.status, cp.type AS product_type
+        r#"SELECT c.id, c.cardholder_id, c.status, cp.type AS product_type,
+                  cp.configuration AS configuration
              FROM cards c
              LEFT JOIN card_products cp ON cp.id = c.card_product_id
             WHERE c.id = $1"#,
@@ -411,6 +677,7 @@ async fn load_card(
         cardholder_id: r.get("cardholder_id"),
         status: r.get("status"),
         product_type: r.get("product_type"),
+        configuration: r.get("configuration"),
     }))
 }
 
@@ -455,6 +722,7 @@ async fn run(
                 cardholder_id: Uuid::nil(),
                 status: String::new(),
                 product_type: None,
+                configuration: None,
             },
         });
     }
@@ -486,7 +754,42 @@ async fn run(
     // debits the customer's own account and approves on the spot. It never
     // asks the credit engine and never places a hold against a line.
     if switch::is_debit_product(card.product_type.as_deref()) {
-        return debit_purchase(state, env_id, req, &card, deadline, &decline).await;
+        // A product that declares a funding policy tops a short account up
+        // from the customer's own places before it debits; a product that
+        // declares none leaves a short account short (the plain debit path).
+        // An unreadable policy is a refusal, never a silent guess.
+        match switch::funding_policy(card.configuration.as_ref()) {
+            Ok(Some(policy)) => {
+                let settlement = match req.settlement_account_id {
+                    Some(a) => a,
+                    None => {
+                        return Ok(Outcome::Recorded {
+                            answer: decline(DeclineReason::InvalidRequest),
+                            card,
+                        })
+                    }
+                };
+                return debit_purchase_with_top_up(
+                    state, env_id, req, &card, &policy, settlement, deadline, &decline,
+                )
+                .await;
+            }
+            Ok(None) => return debit_purchase(state, env_id, req, &card, deadline, &decline).await,
+            Err(reason) => {
+                // A funding policy the switch cannot read is a product
+                // misconfiguration: refuse the purchase, never guess a
+                // direction (a guessed order would move the wrong money).
+                tracing::warn!(
+                    card_id = %card.card_id,
+                    error = %reason,
+                    "debit card product declares an unreadable funding policy"
+                );
+                return Ok(Outcome::Recorded {
+                    answer: decline(DeclineReason::InvalidRequest),
+                    card,
+                });
+            }
+        }
     }
 
     let Some(http) = state.config.switch_http.clone() else {

@@ -5328,7 +5328,8 @@ pub async fn change_pin(
 
 // ── Card Products ──────────────────────────────────────────────────────
 
-const CARD_PRODUCT_COLUMN_LIST: &str = "id, name, type, status, account_range_id, created_at";
+const CARD_PRODUCT_COLUMN_LIST: &str =
+    "id, name, type, status, account_range_id, configuration, created_at";
 
 fn row_to_card_product(row: &sqlx::postgres::PgRow) -> CardProductResponse {
     CardProductResponse {
@@ -5337,6 +5338,7 @@ fn row_to_card_product(row: &sqlx::postgres::PgRow) -> CardProductResponse {
         r#type: row.get("type"),
         status: row.get("status"),
         account_range_id: row.get("account_range_id"),
+        configuration: row.get("configuration"),
         created_at: row.get("created_at"),
     }
 }
@@ -5350,6 +5352,10 @@ pub struct CardProductResponse {
     pub r#type: String,
     pub status: String,
     pub account_range_id: Option<Uuid>,
+    /// The product's configuration, as stored. The debit path reads the
+    /// funding policy a product declares out of it (`DESIGN.md "The debit
+    /// rail"`): a product that declares none leaves a short account short.
+    pub configuration: serde_json::Value,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -5359,6 +5365,12 @@ pub struct CreateCardProductRequest {
     pub r#type: String,
     #[serde(default)]
     pub account_range_id: Option<Uuid>,
+    /// The product's configuration, as stored. A funding policy rides here
+    /// (`{"funding": {"order": "least_yield_first"}}`) so a product can
+    /// say a short balance is topped up before it is debited, and in which
+    /// direction; a product with no funding policy declines a short account.
+    #[serde(default)]
+    pub configuration: Option<serde_json::Value>,
 }
 #[utoipa::path(
     post,
@@ -5390,8 +5402,8 @@ pub async fn create_card_product(
     set_tenant_context(&mut *conn, a.env_id()).await;
     let sql = format!(
         r#"INSERT INTO card_products
-               (env_id, name, type, status, account_range_id)
-           VALUES ($1, $2, $3, 'active', $4)
+               (env_id, name, type, status, account_range_id, configuration)
+           VALUES ($1, $2, $3, 'active', $4, $5)
            RETURNING {CARD_PRODUCT_COLUMN_LIST}"#
     );
     let row = sqlx::query(&sql)
@@ -5399,6 +5411,11 @@ pub async fn create_card_product(
         .bind(&req.name)
         .bind(&req.r#type)
         .bind(req.account_range_id)
+        .bind(
+            req.configuration
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({})),
+        )
         .fetch_one(&mut *conn)
         .await
         .map_err(err_db)?;

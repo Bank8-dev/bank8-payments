@@ -199,6 +199,124 @@ pub fn debit_verdict(amount: Decimal, available: Decimal) -> Result<Decimal, Dec
     Ok(amount)
 }
 
+// ── The just-in-time top-up ───────────────────────────────────────────────
+
+/// The funding policy a card product declares (DESIGN.md "The debit rail"):
+/// when its debit account is short of a purchase, may the switch top the
+/// account up from the customer's own places before it debits?
+///
+/// The POLICY IS DATA ON THE PRODUCT, never the switch's opinion: a product
+/// that declares no funding policy leaves a short account short (it declines,
+/// the way a plain debit card does). A product that declares one names the
+/// ORDER the places are taken in - `least_yield_first` (take from where the
+/// money earns least, so the best-yielding money stays invested) or
+/// `most_yield_first` - and how old a rate may be before a place stops being
+/// a source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FundingPolicy {
+    /// `least_yield_first` or `most_yield_first` - passed to the ledger
+    /// untouched; the ledger owns the ordering.
+    pub order: String,
+    /// How old a confirmed rate may be, in hours, before the place is left
+    /// out as unknown. `None` means the switch's default window.
+    pub max_rate_age_hours: Option<i64>,
+}
+
+/// The order words the funding policy accepts. The ledger refuses anything
+/// else; so does this, so a typo in a product's configuration is a refusal
+/// and never a silent default.
+pub const FUNDING_ORDERS: [&str; 2] = ["least_yield_first", "most_yield_first"];
+
+/// Read the funding policy a card product declares out of its
+/// `configuration` JSON.
+///
+/// The shape is `{"funding": {"order": "...", "max_rate_age_hours": N}}`.
+/// `None` when the product declares none (a short balance declines). An
+/// unknown order word is a refusal - the product is misconfigured and the
+/// switch must not guess a direction.
+pub fn funding_policy(
+    configuration: Option<&serde_json::Value>,
+) -> Result<Option<FundingPolicy>, String> {
+    let Some(funding) = configuration.and_then(|c| c.get("funding")) else {
+        return Ok(None);
+    };
+    if funding.is_null() {
+        return Ok(None);
+    }
+    let order = funding
+        .get("order")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !FUNDING_ORDERS.contains(&order) {
+        return Err(format!(
+            "unknown funding order '{order}'; expected one of {}",
+            FUNDING_ORDERS.join(", ")
+        ));
+    }
+    let max_rate_age_hours = funding.get("max_rate_age_hours").and_then(|v| v.as_i64());
+    if let Some(h) = max_rate_age_hours {
+        if h <= 0 {
+            return Err(format!("max_rate_age_hours must be positive, got {h}"));
+        }
+    }
+    Ok(Some(FundingPolicy {
+        order: order.to_string(),
+        max_rate_age_hours,
+    }))
+}
+
+/// The shortfall a debit purchase needs before it can post.
+///
+/// Zero when the account covers the purchase: no top-up is owed. A positive
+/// amount is what the customer's own places must supply. A non-positive
+/// purchase is malformed, not a shortfall.
+pub fn shortfall(amount: Decimal, available: Decimal) -> Result<Decimal, DeclineReason> {
+    if amount <= Decimal::ZERO {
+        return Err(DeclineReason::InvalidRequest);
+    }
+    Ok((amount - available).max(Decimal::ZERO))
+}
+
+/// One leg of a planned top-up: how much to move out of one place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopUpLeg {
+    pub account_id: Uuid,
+    pub amount: Decimal,
+}
+
+/// What the top-up turned the shortfall into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopUpPlan {
+    /// The account already covers the purchase: nothing to move.
+    NotNeeded,
+    /// Move these legs from the customer's own places, in this order, then
+    /// debit. The total must cover the shortfall for the purchase to stand.
+    Funded {
+        legs: Vec<TopUpLeg>,
+        shortfall: Decimal,
+    },
+}
+
+/// Plan the top-up from the legs the ledger answered for a shortfall.
+///
+/// The ledger has already ranked the places and planned the legs (it owns
+/// the rate ordering); this function is the switch's rule on that answer:
+/// the plan is usable only when the legs are non-empty and they cover the
+/// shortfall IN FULL. A partial cover is not a top-up - the account would
+/// still be short and the debit could not post, so the answer is "do not
+/// debit", never "debit what we found".
+pub fn plan_top_up(shortfall: Decimal, legs: Vec<TopUpLeg>) -> Result<TopUpPlan, DeclineReason> {
+    if shortfall <= Decimal::ZERO {
+        return Ok(TopUpPlan::NotNeeded);
+    }
+    let total: Decimal = legs.iter().map(|l| l.amount).sum();
+    if legs.is_empty() || total < shortfall {
+        return Err(DeclineReason::InsufficientFunds);
+    }
+    Ok(TopUpPlan::Funded { legs, shortfall })
+}
+
 // ── What the peers say ─────────────────────────────────────────────────────
 
 /// The credit engine's answer to one authorization.
@@ -227,6 +345,10 @@ pub struct CardFacts {
     /// a product. `debit` makes this a debit card - `is_debit_product` sends
     /// it down the debit path and no credit engine is asked.
     pub product_type: Option<String>,
+    /// The card product's configuration (`card_products.configuration`). The
+    /// debit path reads the funding policy a product declares out of it; a
+    /// product that declares none leaves a short account short.
+    pub configuration: Option<serde_json::Value>,
 }
 
 // ── The rules, as pure functions ───────────────────────────────────────────
@@ -845,5 +967,134 @@ mod tests {
         // vocabulary has no debit verdict that could hold a loan.
         let v = debit_verdict(d(25), d(100)).unwrap();
         assert_eq!(v, d(25), "the debited amount is the purchase, no partial");
+    }
+
+    // ── The just-in-time top-up rules ────────────────────────────────────
+
+    fn leg(id: u128, amount: &str) -> TopUpLeg {
+        TopUpLeg {
+            account_id: Uuid::from_u128(id),
+            amount: Decimal::from_str_exact(amount).unwrap(),
+        }
+    }
+
+    fn cfg(v: serde_json::Value) -> serde_json::Value {
+        v
+    }
+
+    fn policy_of(v: &serde_json::Value) -> Result<Option<FundingPolicy>, String> {
+        funding_policy(Some(v))
+    }
+
+    #[test]
+    fn a_product_with_no_funding_policy_is_not_topped_up() {
+        assert_eq!(funding_policy(None), Ok(None));
+        assert_eq!(policy_of(&cfg(serde_json::json!({}))), Ok(None));
+        // An explicit null is no policy either.
+        assert_eq!(
+            policy_of(&cfg(serde_json::json!({"funding": null}))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_product_declares_the_funding_order() {
+        let least = policy_of(&cfg(serde_json::json!({
+            "funding": {"order": "least_yield_first"}
+        })))
+        .unwrap()
+        .unwrap();
+        assert_eq!(least.order, "least_yield_first");
+        assert_eq!(least.max_rate_age_hours, None);
+
+        let most = policy_of(&cfg(serde_json::json!({
+            "funding": {"order": "most_yield_first", "max_rate_age_hours": 48}
+        })))
+        .unwrap()
+        .unwrap();
+        assert_eq!(most.order, "most_yield_first");
+        assert_eq!(most.max_rate_age_hours, Some(48));
+    }
+
+    #[test]
+    fn a_funding_policy_with_an_unknown_order_is_refused() {
+        // A typo must be a refusal, never a silent default direction.
+        assert!(policy_of(&cfg(serde_json::json!({
+            "funding": {"order": "cheapest"}
+        })))
+        .is_err());
+        assert!(policy_of(&cfg(serde_json::json!({
+            "funding": {"order": ""}
+        })))
+        .is_err());
+        assert!(policy_of(&cfg(serde_json::json!({
+            "funding": {"order": "least_yield_first", "max_rate_age_hours": 0}
+        })))
+        .is_err());
+    }
+
+    #[test]
+    fn the_shortfall_is_what_the_account_cannot_cover() {
+        assert_eq!(shortfall(d(5), d(100)), Ok(d(0)));
+        assert_eq!(shortfall(d(5), d(5)), Ok(d(0)));
+        assert_eq!(shortfall(d(5), d(0)), Ok(d(5)));
+        assert_eq!(
+            shortfall(d(5), d(3)),
+            Ok(d(2)),
+            "the shortfall is exactly the difference"
+        );
+        assert_eq!(shortfall(d(0), d(100)), Err(DeclineReason::InvalidRequest));
+    }
+
+    #[test]
+    fn a_top_up_is_planned_only_when_the_places_cover_the_whole_shortfall() {
+        let plan = plan_top_up(d(0), vec![]).unwrap();
+        assert_eq!(plan, TopUpPlan::NotNeeded);
+
+        let covered = plan_top_up(d(5), vec![leg(2, "5")]).unwrap();
+        assert_eq!(
+            covered,
+            TopUpPlan::Funded {
+                legs: vec![leg(2, "5")],
+                shortfall: d(5)
+            }
+        );
+
+        // Two places together cover it: the legs are kept in the order the
+        // ledger answered.
+        let split = plan_top_up(d(5), vec![leg(2, "3"), leg(3, "2")]).unwrap();
+        assert_eq!(
+            split,
+            TopUpPlan::Funded {
+                legs: vec![leg(2, "3"), leg(3, "2")],
+                shortfall: d(5)
+            }
+        );
+    }
+
+    #[test]
+    fn a_partial_cover_is_not_a_top_up() {
+        // The places cannot cover the shortfall: insufficient funds, never a
+        // debit against an account that would still be short.
+        assert_eq!(
+            plan_top_up(d(5), vec![leg(2, "3")]),
+            Err(DeclineReason::InsufficientFunds)
+        );
+        assert_eq!(
+            plan_top_up(d(5), vec![]),
+            Err(DeclineReason::InsufficientFunds)
+        );
+        // More than the shortfall is fine: the ledger planned the exact legs.
+        let over = plan_top_up(d(5), vec![leg(2, "7")]).unwrap();
+        assert!(matches!(over, TopUpPlan::Funded { .. }));
+    }
+
+    #[test]
+    fn a_top_up_is_never_a_credit_decision() {
+        // The top-up answer is a plan, not a Decision: it cannot carry a
+        // line, a certificate or a hold.
+        let plan = plan_top_up(d(5), vec![leg(2, "5")]).unwrap();
+        assert!(matches!(plan, TopUpPlan::Funded { .. }));
+        let _ = Uuid::nil();
     }
 }
