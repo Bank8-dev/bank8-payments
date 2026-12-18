@@ -8990,6 +8990,14 @@
           "created_at"
         ],
         "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The customer's own account a debit card is issued against, when the\nissuer bound one. A debit purchase debits this account."
+          },
           "card_product_id": {
             "type": [
               "string",
@@ -9374,6 +9382,14 @@
           "cardholder_id"
         ],
         "properties": {
+          "account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The customer's own account the card is issued against. Required to\nbind a debit card: the card debits this account on every purchase."
+          },
           "card_product_id": {
             "type": [
               "string",
