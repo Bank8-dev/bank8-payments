@@ -452,6 +452,39 @@ that must time out (`91`). The simulator builds the request, hands it
 to the switch, and decodes the switch's answer into a response message
 - so the round trip exercises the codec against the real path.
 
+**Transfers to a payee.** `POST /v1/transfers` sends money from the caller's
+own ledger account to a payee, choosing the scheme the transfer rides:
+`sepa_ct`, `sepa_instant`, `domestic` or `cross_border` - the payment systems
+this service already speaks (its configuration packs declare the SEPA
+Credit Transfer and SEPA Instant/TIPS flows, the domestic B8 credit transfer
+and SWIFT). A scheme the service does not implement is refused rather than
+accepted and then dropped.
+
+The currency is REQUIRED and never defaulted: the instruction names the
+currency the amount is in, a three-letter code, and a euro transfer is not
+sent on the domestic scheme. A transfer in a currency the caller did not name
+could leave the payer's account in the wrong one.
+
+The money movement is one ledger posting: the payer's account is debited and
+the chosen scheme's clearing account - the ledger's seeded internal
+`clearing` account for that denomination - is credited, in the transfer's own
+currency. That is the only money this service moves; the scheme's own
+settlement is the scheme's work. The payer's account is bound to the caller
+by the ledger's owner-match read: a customer transfers only from an account
+they own, and someone else's account is answered not-found like an unknown
+one. A service (m2m) caller may name any account, as it acts for the bank.
+
+The transfer is recorded first (`payments.transfers`, pending) and answered
+`posted` only when the ledger accepted the posting; a refused or unreachable
+ledger leaves it `failed` with the reason and answers 502. A repeated
+idempotency key returns the recorded transfer and moves no second money. The
+events `bank8:payments:transfer:{created,posted,failed}` ride the outbox.
+
+A ledger posting now takes its denomination from the accounts it moves
+between: omitted, it is the debit account's (the credit account's must
+agree); given, it must agree with both - a posting in a currency an account
+is not held in would open a second balance beside the real one.
+
 **Schedules and the maintenance sweep.** The service declares its
 maintenance schedules (`authorisation_expiry_check` among them) with a
 `target_config` naming `/v1/internal/schedules/trigger`, but the
@@ -604,6 +637,7 @@ targets; `security()` annotations declare the scope per endpoint):
 | Cards | `GET/POST /v1/cards`, `GET /v1/cards/{id}`, `…/profile`, `/v1/cards/cardholders/{id}` + `/cards`, `/v1/cards/products/{id}` + `/account-ranges|add-account-ranges|remove-account-ranges`, `/v1/cards/issuance/issue|{id}/replace|get-details|get-pin|update-pin|reset-lvt|reset-pin-attempts`, `/v1/cards/sessions/initiate`, `/v1/cards/card-tokens/{id}`, `/v1/cards/3ds-records/{id}`, `/v1/cards/card-orders`, `/v1/cards/card-order-batches`, `POST /v1/cards/{id}/reveal`, `POST /v1/cards/{id}/digital-twin`, `POST /v1/cards/digital` | `bank8:payments:cards:read` / `:write`, `bank8:payments:issuance:read` / `:write`, `bank8:payments:cardholders:write` |
 | Mandates | `GET/POST /v1/mandates` + `/{id}` | `bank8:payments:mandates:read` / `:write` |
 | Payees | `/v1/payees`, `/v1/payees/{id}`, `/v1/payees/search` | mandates-family |
+| Transfers | `POST /v1/transfers` (send to a payee with a scheme), `GET /v1/transfers`, `GET /v1/transfers/{id}` | `bank8:payments:transfers:read` / `:write` | `bank8:payments:transfer:{created,posted,failed}` |
 | Files | `GET/POST /v1/files`, `GET …/{id}`, `POST …/{id}/submit`, `/v1/instruction-files`, `/v1beta/instruction-files/initiate` | `bank8:payments:files:read` / `:write` |
 | Authorization switch | `POST /v1/authorisations` (the hot path), `GET /v1/authorisations/{ref}` (by network reference), `GET /v1/cards/{id}/authorisations` (a card's history), `POST /v1/authorisations/{ref}/capture` (presentment: settle an approved authorization at its settled amount) | `bank8:payments:authorisations:write` / `:read` |
 | File specs | `/v1/instruction-file-specifications`, `/v1beta/instruction-file-specification-versions` + `/validate` | files-family |

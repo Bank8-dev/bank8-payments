@@ -406,3 +406,70 @@ fn a_card_can_be_offered_to_a_device_wallet_and_the_token_recorded() {
         "the route is in the published contract"
     );
 }
+
+#[test]
+fn an_outbound_transfer_names_its_scheme_and_its_currency() {
+    // BRD-12: a transfer to a payee chooses the scheme it rides and names the
+    // currency it is in; nothing defaults the currency.
+    let api = src("src/transfers.rs");
+    assert!(
+        !api.contains("default_denom"),
+        "the transfer module must not default the currency to one"
+    );
+    let handlers = src("src/handlers/transfers.rs");
+    assert!(
+        !handlers.contains("default_denom")
+            && !handlers.contains("serde(default = \"default_denom\")"),
+        "the transfer request carries no default currency"
+    );
+    assert!(
+        api.contains("a transfer must name its currency"),
+        "an unnamed currency is refused"
+    );
+    assert!(
+        api.contains("a three-letter currency code"),
+        "a malformed currency code is refused"
+    );
+    assert!(
+        api.contains("Scheme::SepaCreditTransfer")
+            && api.contains("Scheme::SepaInstant")
+            && api.contains("Scheme::Domestic")
+            && api.contains("Scheme::CrossBorder"),
+        "the four schemes the service speaks are the choice"
+    );
+
+    assert!(
+        handlers.contains("/v1/transfers"),
+        "the transfer route is declared"
+    );
+    assert!(
+        handlers.contains("bank8:payments:transfers:write")
+            && handlers.contains("bank8:payments:transfers:read"),
+        "the transfer routes are behind their own scopes"
+    );
+    assert!(
+        handlers.contains("owner-match"),
+        "the payer's account must be the caller's own (the ledger owner check)"
+    );
+    assert!(
+        handlers.contains("product_type=clearing"),
+        "the transfer credits the scheme's clearing account"
+    );
+    assert!(
+        handlers.contains("INSERT INTO transfers"),
+        "the transfer is recorded with its scheme and currency"
+    );
+    let server = src("src/server.rs");
+    assert!(
+        server.contains("/v1/transfers") && server.contains("transfers::create_transfer"),
+        "the transfer routes are served"
+    );
+    let sql = src("sql/init.sql");
+    assert!(
+        sql.contains("CREATE TABLE IF NOT EXISTS payments.transfers")
+            && sql.contains(
+                "CHECK (scheme IN ('sepa_ct', 'sepa_instant', 'domestic', 'cross_border'))"
+            ),
+        "the transfers table records the scheme and its closed vocabulary"
+    );
+}

@@ -634,6 +634,17 @@ pub fn routes(
                 .delete(crate::pay_api::delete_payee),
         )
         .route("/v1/payees/search", post(crate::pay_api::search_payees))
+        // Outbound transfers to a payee, with a scheme choice (BRD-12,
+        // DESIGN.md "Transfers to a payee").
+        .route(
+            "/v1/transfers",
+            post(crate::handlers::transfers::create_transfer)
+                .get(crate::handlers::transfers::list_transfers),
+        )
+        .route(
+            "/v1/transfers/{id}",
+            get(crate::handlers::transfers::get_transfer),
+        )
         // : versioned configuration.
         .route("/v1/rule-versions", get(crate::pay_api::list_rule_versions))
         .route(

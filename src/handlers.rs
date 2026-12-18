@@ -9,6 +9,8 @@
 /// The authorization switch's handlers (DESIGN.md "The authorization
 /// switch") - a cluster of its own beside the flat handler list.
 pub mod authorisations;
+/// Outbound transfers to a payee (BRD-12, DESIGN.md "Transfers to a payee").
+pub mod transfers;
 
 use std::sync::Arc;
 

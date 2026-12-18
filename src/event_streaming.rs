@@ -55,6 +55,9 @@ pub enum ResourceType {
     ThreeDSRecord,
     Template,
     TemplateVersion,
+    /// One outbound transfer to a payee (BRD-12). Emits `created`, `posted`
+    /// and `failed`.
+    Transfer,
 }
 
 impl ResourceType {
@@ -83,6 +86,7 @@ impl ResourceType {
             "rule_set_version" => Ok(Self::RuleSetVersion),
             "rule_version" => Ok(Self::RuleVersion),
             "three_ds_record" => Ok(Self::ThreeDSRecord),
+            "transfer" => Ok(Self::Transfer),
             "template" => Ok(Self::Template),
             "template_version" => Ok(Self::TemplateVersion),
             other => Err(format!("unknown resource type: {other}")),
@@ -116,6 +120,7 @@ impl ResourceType {
             Self::ThreeDSRecord => "three_ds_record",
             Self::Template => "template",
             Self::TemplateVersion => "template_version",
+            Self::Transfer => "transfer",
         }
     }
 }
@@ -352,6 +357,7 @@ mod tests {
             ResourceType::ThreeDSRecord,
             ResourceType::Template,
             ResourceType::TemplateVersion,
+            ResourceType::Transfer,
         ] {
             assert_eq!(ResourceType::from_str(t.as_str()).unwrap(), t);
         }

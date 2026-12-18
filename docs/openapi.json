@@ -8465,6 +8465,168 @@
         "security": []
       }
     },
+    "/v1/transfers": {
+      "get": {
+        "tags": [
+          "transfers"
+        ],
+        "summary": "`GET /v1/transfers` - the environment's transfers, newest first.",
+        "operationId": "list_transfers",
+        "parameters": [
+          {
+            "name": "from_account_id",
+            "in": "path",
+            "description": "Only this payer account's transfers.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recorded transfers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TransferResponse"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:transfers:read"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:transfers:read": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "transfers"
+        ],
+        "summary": "`POST /v1/transfers` - an outbound transfer to a payee with a scheme\nchoice (BRD-12).",
+        "description": "The transfer is recorded first (pending), then the ledger posting moves the\nmoney: the payer's account is debited and the chosen scheme's clearing\naccount credited, in the transfer's own currency. The transfer is answered\n`posted` only when the ledger accepted the batch; a refused or unreachable\nledger leaves it `failed` with the reason, and the response says so. A\nrepeated idempotency key returns the recorded transfer and moves no second\nmoney.",
+        "operationId": "create_transfer",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTransferRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The transfer and its ledger posting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:transfers:write"
+          },
+          "404": {
+            "description": "Payee or payer account not found"
+          },
+          "409": {
+            "description": "The scheme's clearing account is not configured"
+          },
+          "422": {
+            "description": "Unknown scheme, bad amount or bad currency"
+          },
+          "502": {
+            "description": "The ledger refused or could not be reached"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:transfers:write": []
+          }
+        ]
+      }
+    },
+    "/v1/transfers/{id}": {
+      "get": {
+        "tags": [
+          "transfers"
+        ],
+        "summary": "`GET /v1/transfers/{id}` - one recorded transfer.",
+        "operationId": "get_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The recorded transfer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:transfers:read"
+          },
+          "404": {
+            "description": "Transfer not found"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:transfers:read": []
+          }
+        ]
+      }
+    },
     "/v1/users": {
       "get": {
         "tags": [
@@ -10694,6 +10856,55 @@
           "template_id": {
             "type": "string",
             "format": "uuid"
+          }
+        }
+      },
+      "CreateTransferRequest": {
+        "type": "object",
+        "description": "`POST /v1/transfers` - send money from the caller's account to a payee,\nchoosing the scheme it rides.",
+        "required": [
+          "payee_id",
+          "from_account_id",
+          "amount",
+          "currency",
+          "scheme"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string",
+            "description": "The amount, in the currency's major units, as a decimal string."
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency the amount is in (a three-letter code). Never defaulted."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A note for the payee, when one is wanted."
+          },
+          "from_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The payer's own ledger account the money leaves."
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The caller's idempotency key. Repeated, it returns the original\ntransfer rather than sending twice."
+          },
+          "payee_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The payee the money goes to."
+          },
+          "scheme": {
+            "type": "string",
+            "description": "The scheme the transfer rides: `sepa_ct`, `sepa_instant`, `domestic` or\n`cross_border`."
           }
         }
       },
@@ -13990,6 +14201,72 @@
           },
           "transaction_id": {
             "type": "string"
+          }
+        }
+      },
+      "TransferResponse": {
+        "type": "object",
+        "description": "A transfer as the API returns it.",
+        "required": [
+          "id",
+          "payee_id",
+          "from_account_id",
+          "amount",
+          "currency",
+          "scheme",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the transfer failed, when it did."
+          },
+          "from_account_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "payee_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "posting_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The ledger batch the money moved on, once posted."
+          },
+          "scheme": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "description": "`pending`, `posted` or `failed`."
           }
         }
       },

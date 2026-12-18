@@ -70,6 +70,8 @@ const HANDLER_ACTIONS: &[&str] = &[
     "bank8:payments:tasks:write",
     "bank8:payments:templates:read",
     "bank8:payments:templates:write",
+    "bank8:payments:transfers:read",
+    "bank8:payments:transfers:write",
     "bank8:payments:users:read",
 ];
 

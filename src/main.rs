@@ -124,6 +124,8 @@ mod swift_agi;
 #[allow(dead_code)]
 mod templates;
 #[allow(dead_code)]
+mod transfers;
+#[allow(dead_code)]
 mod tips_flows;
 #[allow(dead_code)]
 mod visa_dps;

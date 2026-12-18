@@ -834,6 +834,33 @@ CREATE TABLE IF NOT EXISTS payments.card_product_account_ranges (
 );
 SELECT payments.enable_rls('payments.card_product_account_ranges');
 
+-- Outbound transfers to a payee (BRD-12). One row per transfer the customer
+-- asked for: the payer's account, the payee, the scheme chosen and the
+-- currency the amount is in - never an assumed one.
+CREATE TABLE IF NOT EXISTS payments.transfers (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    env_id          UUID NOT NULL,
+    payee_id        UUID NOT NULL REFERENCES payments.payees(id),
+    from_account_id UUID NOT NULL,
+    clearing_account_id UUID,
+    amount          NUMERIC(28,10) NOT NULL CHECK (amount > 0),
+    currency        TEXT NOT NULL,
+    scheme          TEXT NOT NULL
+                    CHECK (scheme IN ('sepa_ct', 'sepa_instant', 'domestic', 'cross_border')),
+    status          TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'posted', 'failed')),
+    description     TEXT,
+    idempotency_key TEXT NOT NULL,
+    posting_id      UUID,
+    error_message   TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (env_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_payments_transfers_env ON payments.transfers (env_id);
+CREATE INDEX IF NOT EXISTS idx_payments_transfers_from ON payments.transfers (from_account_id);
+SELECT payments.enable_rls('payments.transfers');
+
 -- PA-13: Sandbox simulation audit trail.
 CREATE TABLE IF NOT EXISTS payments.sandbox_simulations (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
