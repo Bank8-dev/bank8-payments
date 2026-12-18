@@ -47,6 +47,10 @@ const SIMULATED_MODULES: &[(&str, &str)] = &[
         "wallet_token_simulator",
         "Device wallet token simulator (EMV tokenisation)",
     ),
+    (
+        "scheme_simulator",
+        "Outbound scheme simulator (ISO 20022 acknowledgements)",
+    ),
 ];
 
 fn src_dir() -> &'static Path {

@@ -380,6 +380,27 @@ or a second wallet is a new token with the same payment account reference.
 The token's lifecycle is the simulator's forward-only one (`active`,
 `suspended`, `deleted`), enforced by the card-token update route.
 
+**The outbound scheme simulator** (`scheme_simulator`, SIM-6). The simulator
+plays the receiving scheme for a transfer the bank sends out: a domestic
+transfer, a cross-border transfer and a real-time payment. It is pure and
+deterministic and answers in the ISO 20022 messages the service already
+implements - `pain.001` is the outgoing initiation, `pacs.008` what the
+scheme receives and relays, `pacs.002` the payment status report carrying the
+ISO 20022 transaction status (`ACSC`, `ACSP`, `PDNG`, `RJCT`), and `pacs.004`
+the return when the scheme sends the money back.
+
+Each document is the shape the service's own validators read (`Document.
+FIToFIPmtStsRpt` with `GrpHdr.MsgId` and `TxInf`; `Document.CdtTrfTxInf` with
+the UETR; `Document.PmtRtr` with its reason code), so a simulated
+acknowledgement validates against the same rules a live scheme's would, and a
+rejection may be accompanied by the return of the money.
+
+`POST /v1/sandbox/schemes/simulate` builds the acknowledgement (and the return
+when a rejected answer names a reason), validates it with the service's own
+check and records what it scripted. It answers only where the sandbox feature
+gate is on and behind `bank8:payments:sandbox:write`; the module is marked
+`SIMULATED` and sits under the exposure guard.
+
 **The device wallet token simulator** (`wallet_token_simulator`). The
 simulator plays the two outside parties of EMV payment tokenisation: the
 token requestor (the wallet on the device, asking for a token) and the

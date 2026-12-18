@@ -8091,6 +8091,55 @@
         ]
       }
     },
+    "/v1/sandbox/schemes/simulate": {
+      "post": {
+        "tags": [
+          "sandbox"
+        ],
+        "summary": "`POST /v1/sandbox/schemes/simulate` - play the receiving scheme's answer to\nan outbound transfer: a domestic transfer, a cross-border transfer or a\nreal-time payment, acknowledged in the ISO 20022 messages the service\nalready implements.",
+        "description": "The simulator is a pure script (`scheme_simulator`): the acknowledgement is\na `pacs.002` payment status report the service's own validator accepts, and\na return is a `pacs.004`. It answers only where the sandbox feature gate is\non and records what it scripted.",
+        "operationId": "sandbox_simulate_scheme",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SchemeSimulateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The scheme's acknowledgement and status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemeSimulateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing bank8:payments:sandbox:write"
+          },
+          "422": {
+            "description": "Unknown channel, answer or a malformed amount"
+          },
+          "503": {
+            "description": "The sandbox feature gate is off"
+          }
+        },
+        "security": [
+          {
+            "bank8:payments:sandbox:write": []
+          }
+        ]
+      }
+    },
     "/v1/sandbox/swift-agi/simulate": {
       "post": {
         "tags": [
@@ -13500,6 +13549,109 @@
           },
           "status": {
             "type": "string"
+          }
+        }
+      },
+      "SchemeSimulateRequest": {
+        "type": "object",
+        "description": "One run of the outbound scheme simulator: a transfer sent out on one of the\nschemes the service speaks, with the answer the receiving scheme gives.",
+        "required": [
+          "channel",
+          "original_msg_id",
+          "uetr",
+          "amount",
+          "currency"
+        ],
+        "properties": {
+          "amount": {
+            "type": "string",
+            "description": "The amount, as a decimal string in the currency's major units."
+          },
+          "answer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The answer the scheme gives: `accepted`, `accepted_pending_settlement`,\n`pending` or `rejected`."
+          },
+          "channel": {
+            "type": "string",
+            "description": "The scheme channel: `domestic`, `cross_border` or `real_time`."
+          },
+          "currency": {
+            "type": "string",
+            "description": "The currency the amount is in (a three-letter code)."
+          },
+          "original_msg_id": {
+            "type": "string",
+            "description": "The bank's original outgoing message id (the `pacs.008` MsgId)."
+          },
+          "return_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the scheme returns the money (a `pacs.004`), the return reason code."
+          },
+          "uetr": {
+            "type": "string",
+            "description": "The transfer's UETR (the ISO 20022 end-to-end transaction reference)."
+          }
+        }
+      },
+      "SchemeSimulateResponse": {
+        "type": "object",
+        "description": "What the scheme simulator answers: the acknowledgement document and the\nstatus it carries.",
+        "required": [
+          "id",
+          "simulation_type",
+          "simulated",
+          "channel",
+          "payment_system",
+          "status_code",
+          "acknowledgement",
+          "created_at"
+        ],
+        "properties": {
+          "acknowledgement": {
+            "$ref": "#/components/schemas/Value",
+            "description": "The `pacs.002` acknowledgement document, as the scheme's validator\nreads it."
+          },
+          "channel": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "payment_system": {
+            "type": "string"
+          },
+          "return_message": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Value",
+                "description": "The `pacs.004` return document, when the scheme returns the money."
+              }
+            ]
+          },
+          "simulated": {
+            "type": "boolean",
+            "description": "Always `true`: the simulator never contacts a real scheme."
+          },
+          "simulation_type": {
+            "type": "string"
+          },
+          "status_code": {
+            "type": "string",
+            "description": "The ISO 20022 transaction status code (`ACSC`, `ACSP`, `PDNG`, `RJCT`)."
           }
         }
       },

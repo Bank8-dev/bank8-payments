@@ -108,6 +108,8 @@ mod payment_matching;
 #[allow(dead_code)]
 mod routes_missing;
 #[allow(dead_code)]
+mod scheme_simulator;
+#[allow(dead_code)]
 mod routing;
 #[allow(dead_code)]
 mod rule_execution;

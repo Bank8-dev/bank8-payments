@@ -868,6 +868,13 @@ pub fn routes(
             "/v1/sandbox/credit-transfers/simulate",
             post(crate::pay_api::sandbox_simulate_credit_transfer),
         )
+        // The outbound scheme simulator (SIM-6, DESIGN.md "The outbound scheme
+        // simulator"): acknowledges a domestic, cross-border or real-time
+        // transfer in the ISO 20022 message set.
+        .route(
+            "/v1/sandbox/schemes/simulate",
+            post(crate::pay_api::sandbox_simulate_scheme),
+        )
         .route(
             "/v1/sandbox/swift-agi/simulate",
             post(crate::pay_api::sandbox_simulate_swift_agi),

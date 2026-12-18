@@ -167,6 +167,7 @@ use crate::templates;
         pay_api::sandbox_simulate_iso8583,
         pay_api::sandbox_simulate_wallet_token,
         pay_api::sandbox_simulate_credit_transfer,
+        pay_api::sandbox_simulate_scheme,
         pay_api::sandbox_simulate_swift_agi,
         pay_api::sandbox_simulate_fedwire,
         pay_api::sandbox_resume_instruction,

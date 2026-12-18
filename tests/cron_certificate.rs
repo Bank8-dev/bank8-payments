@@ -473,3 +473,51 @@ fn an_outbound_transfer_names_its_scheme_and_its_currency() {
         "the transfers table records the scheme and its closed vocabulary"
     );
 }
+
+#[test]
+fn the_outbound_scheme_simulator_acknowledges_in_iso20022() {
+    // SIM-6: the outbound scheme simulator answers a domestic, cross-border or
+    // real-time transfer in the ISO 20022 message set the service implements.
+    let api = src("src/pay_api.rs");
+    let start = api
+        .find("pub async fn sandbox_simulate_scheme(")
+        .expect("the scheme simulator handler");
+    let rest = &api[start..];
+    let end = rest.find("\n/// ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        body.contains("sim::pacs002_ack(") && body.contains("sim::pacs004_return("),
+        "the acknowledgement is a pacs.002 and a return is a pacs.004"
+    );
+    assert!(
+        body.contains("sim::validate_ack("),
+        "the acknowledgement is validated by the service's own check"
+    );
+    assert!(
+        body.contains("INSERT") || body.contains("record_sandbox("),
+        "the simulator records what it scripted"
+    );
+
+    let sim = src("src/scheme_simulator.rs");
+    assert!(
+        sim.contains("pub const SIMULATED: bool = true;"),
+        "the module is marked simulated"
+    );
+    assert!(
+        sim.contains("FIToFIPmtStsRpt") && sim.contains("FIToFICstmrCdtTrf"),
+        "the documents are the ISO 20022 message set"
+    );
+    assert!(
+        sim.contains("ACSC")
+            && sim.contains("ACSP")
+            && sim.contains("PDNG")
+            && sim.contains("RJCT"),
+        "the transaction status codes are the ISO 20022 set"
+    );
+
+    let server = src("src/server.rs");
+    assert!(
+        server.contains("/v1/sandbox/schemes/simulate"),
+        "the simulator route is served"
+    );
+}

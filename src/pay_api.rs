@@ -7150,3 +7150,186 @@ pub async fn provision_wallet_token(
         created_at,
     }))
 }
+
+// ── The outbound scheme simulator (SIM-6) ────────────────────────────────────
+
+/// One run of the outbound scheme simulator: a transfer sent out on one of the
+/// schemes the service speaks, with the answer the receiving scheme gives.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct SchemeSimulateRequest {
+    /// The scheme channel: `domestic`, `cross_border` or `real_time`.
+    pub channel: String,
+    /// The answer the scheme gives: `accepted`, `accepted_pending_settlement`,
+    /// `pending` or `rejected`.
+    #[serde(default)]
+    pub answer: Option<String>,
+    /// The bank's original outgoing message id (the `pacs.008` MsgId).
+    pub original_msg_id: String,
+    /// The transfer's UETR (the ISO 20022 end-to-end transaction reference).
+    pub uetr: String,
+    /// The amount, as a decimal string in the currency's major units.
+    pub amount: String,
+    /// The currency the amount is in (a three-letter code).
+    pub currency: String,
+    /// When the scheme returns the money (a `pacs.004`), the return reason code.
+    #[serde(default)]
+    pub return_reason: Option<String>,
+}
+
+/// What the scheme simulator answers: the acknowledgement document and the
+/// status it carries.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SchemeSimulateResponse {
+    pub id: Uuid,
+    pub simulation_type: String,
+    /// Always `true`: the simulator never contacts a real scheme.
+    pub simulated: bool,
+    pub channel: String,
+    pub payment_system: String,
+    /// The ISO 20022 transaction status code (`ACSC`, `ACSP`, `PDNG`, `RJCT`).
+    pub status_code: String,
+    /// The `pacs.002` acknowledgement document, as the scheme's validator
+    /// reads it.
+    pub acknowledgement: JsonValue,
+    /// The `pacs.004` return document, when the scheme returns the money.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_message: Option<JsonValue>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// `POST /v1/sandbox/schemes/simulate` - play the receiving scheme's answer to
+/// an outbound transfer: a domestic transfer, a cross-border transfer or a
+/// real-time payment, acknowledged in the ISO 20022 messages the service
+/// already implements.
+///
+/// The simulator is a pure script (`scheme_simulator`): the acknowledgement is
+/// a `pacs.002` payment status report the service's own validator accepts, and
+/// a return is a `pacs.004`. It answers only where the sandbox feature gate is
+/// on and records what it scripted.
+#[utoipa::path(
+    post,
+    path = "/v1/sandbox/schemes/simulate",
+    request_body = SchemeSimulateRequest,
+    responses(
+        (status = 200, description = "The scheme's acknowledgement and status", body = SchemeSimulateResponse),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing bank8:payments:sandbox:write"),
+        (status = 422, description = "Unknown channel, answer or a malformed amount"),
+        (status = 503, description = "The sandbox feature gate is off"),
+    ),
+    security(("bank8:payments:sandbox:write" = [])),
+    tag = "sandbox",
+)]
+pub async fn sandbox_simulate_scheme(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SchemeSimulateRequest>,
+) -> Result<Json<SchemeSimulateResponse>, (StatusCode, String)> {
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
+    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
+    crate::policy::require(
+        &state.policy,
+        &a,
+        &headers,
+        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
+    )
+    .await?;
+
+    use crate::scheme_simulator as sim;
+    let channel = sim::SchemeChannel::parse(&req.channel).ok_or((
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!(
+            "unknown channel '{}': expected domestic, cross_border or real_time",
+            req.channel
+        ),
+    ))?;
+    let answer_word = req.answer.as_deref().unwrap_or("accepted");
+    let answer = sim::SchemeAnswer::parse(answer_word).ok_or((
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!(
+            "unknown answer '{answer_word}': expected accepted, accepted_pending_settlement, pending or rejected"
+        ),
+    ))?;
+    // The amount must be a positive decimal and the currency a three-letter
+    // code: the ISO 20022 amount fields carry decimals, never floats.
+    let amount: rust_decimal::Decimal = req.amount.trim().parse().map_err(|_| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("amount '{}' is not a decimal number", req.amount),
+        )
+    })?;
+    if amount <= rust_decimal::Decimal::ZERO {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "amount must be positive".into(),
+        ));
+    }
+    let currency = req.currency.trim().to_ascii_uppercase();
+    if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("currency '{currency}' is not a three-letter currency code"),
+        ));
+    }
+    if req.uetr.trim().is_empty() || req.original_msg_id.trim().is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a scheme acknowledgement needs the original message id and the UETR".into(),
+        ));
+    }
+
+    let amount_text = amount.to_string();
+    let acknowledgement = sim::pacs002_ack(
+        channel,
+        answer,
+        req.original_msg_id.trim(),
+        req.uetr.trim(),
+        &amount_text,
+        &currency,
+    );
+    sim::validate_ack(&acknowledgement).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // A rejection may be accompanied by the scheme returning the money.
+    let return_message = if answer == sim::SchemeAnswer::Rejected {
+        req.return_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|reason| {
+                sim::pacs004_return(
+                    req.original_msg_id.trim(),
+                    req.uetr.trim(),
+                    &amount_text,
+                    &currency,
+                    reason,
+                )
+            })
+    } else {
+        None
+    };
+
+    let env_id = a.env_id();
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut *conn, env_id).await;
+    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
+    let result = serde_json::json!({
+        "channel": channel.as_str(),
+        "payment_system": channel.payment_system(),
+        "status_code": answer.status_code(),
+        "acknowledgement": acknowledgement,
+        "return_message": return_message,
+    });
+    let id = record_sandbox(&mut conn, env_id, "outbound_scheme", &input, &result).await?;
+    conn.commit().await.map_err(err_db)?;
+
+    Ok(Json(SchemeSimulateResponse {
+        id,
+        simulation_type: "outbound_scheme".into(),
+        simulated: true,
+        channel: channel.as_str().to_string(),
+        payment_system: channel.payment_system().to_string(),
+        status_code: answer.status_code().to_string(),
+        acknowledgement,
+        return_message,
+        created_at: chrono::Utc::now(),
+    }))
+}

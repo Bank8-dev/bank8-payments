@@ -55,6 +55,7 @@ pub mod policy;
 pub mod postings;
 pub mod registration;
 pub mod routes_missing;
+pub mod scheme_simulator;
 pub mod routing;
 pub mod rule_execution;
 pub mod rules;
