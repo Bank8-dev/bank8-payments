@@ -145,6 +145,23 @@ pub async fn build_state(
             policy: policy_engine,
             auth_client: Arc::new(core.config.sentin8_auth_client.clone()),
         },
+        // Certificate-workload map (auth DESIGN §4.3f): Sentin8:Cron fires the
+        // internal schedule routes with a workload certificate and no bearer,
+        // so those handlers need the map to resolve its identity.
+        workload_registry: match sentin8::auth::workload_registry::WorkloadMap::boot_load(
+            "bank8:payments",
+        )
+        .await
+        {
+            Ok(map) => map,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "payments: workload registry map unavailable at boot - certificate-workload calls fail-closed until next boot"
+                );
+                sentin8::auth::workload_registry::WorkloadMap::boot_load_empty("bank8:payments")
+            }
+        },
     };
 
     Ok(state)

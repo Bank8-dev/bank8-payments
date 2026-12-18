@@ -410,6 +410,12 @@ clear refusal instead of running the wrong one. The
 the presentment-expiry sweep and the reconciliation sweep, both
 idempotent, and answers both results.
 
+The fire arrives with Sentin8:Cron's workload certificate and no bearer
+token (the TLS handshake IS the identity), so the internal schedule route
+authenticates through the bearer-first certificate fallback
+(`auth::verify`) and the `sentin8:cron` workload is granted the
+`bank8:payments:instructions:write` scope the route checks.
+
 ## 3. Data Model
 
 55 domain tables in the service's own schema `payments` (all

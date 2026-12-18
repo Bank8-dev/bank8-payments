@@ -2102,7 +2102,7 @@ pub async fn internal_schedule_run(
     headers: HeaderMap,
     Json(req): Json<ScheduleRunRequest>,
 ) -> Result<Json<ScheduleRunReply>, (StatusCode, String)> {
-    let a = auth::verify_token(&state.config, &headers).await?;
+    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require(
         &state.policy,
         &a,

@@ -43,6 +43,11 @@ pub struct AppState {
     /// Shared Sentin8:Policy admin surface (§3.6) - same engine
     /// instance the request path evaluates.
     pub admin: sentin8::shield::admin::SharedAdminState,
+    /// Boot-loaded certificate-workload map (auth DESIGN §4.3f): resolves the
+    /// caller's identity for token-free M2M calls from the TLS-injected
+    /// client-certificate headers. Sentin8:Cron fires the internal schedule
+    /// routes with its certificate and no bearer.
+    pub workload_registry: sentin8::auth::workload_registry::WorkloadMap,
 }
 
 pub(crate) async fn set_tenant_context(conn: &mut sqlx::PgConnection, env_id: Uuid) {

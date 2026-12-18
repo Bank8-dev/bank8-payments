@@ -157,6 +157,14 @@ const M2M_GRANTS: &[M2mGrant] = &[
             "bank8:ledger:balances:read",
         ],
     },
+    // The platform Cron workload fires the internal schedule routes with its
+    // certificate and no bearer (the TLS handshake IS the identity). Its grant
+    // carries the scope the internal schedule route checks, the same pattern
+    // bank8-reporting uses for its filing-calendar due-check.
+    M2mGrant {
+        workload: "sentin8:cron",
+        scopes: &["bank8:payments:instructions:write"],
+    },
 ];
 
 const ADMIN_SCOPES: &[AdminScope] = &[
