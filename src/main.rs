@@ -112,8 +112,6 @@ mod rule_execution;
 #[allow(dead_code)]
 mod rules;
 #[allow(dead_code)]
-mod schedules;
-#[allow(dead_code)]
 mod sepa_flows;
 #[allow(dead_code)]
 mod server;

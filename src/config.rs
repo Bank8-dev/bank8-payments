@@ -141,7 +141,8 @@ pub struct PaymentsConfig {
     /// service's internal API; NOT the Func client's own auth).
     pub sentin8_func_token: String,
     /// Sentin8:Cron base URL - recurring-payment schedule registration
-    /// (design §10) and the default-schedules seed at boot.
+    /// (design §10). The default schedules are declarative now: the
+    /// registration's `schedules` section provisions them at enroll time.
     pub sentin8_cron_url: String,
     /// Dev-only override token for Cron; production sources the token from
     /// the DCR-registered `payments` workload (mirrors `func_token`).

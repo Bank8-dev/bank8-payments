@@ -57,7 +57,6 @@ pub mod routes_missing;
 pub mod routing;
 pub mod rule_execution;
 pub mod rules;
-pub mod schedules;
 pub mod sepa_flows;
 pub mod server;
 pub mod state_machine;
