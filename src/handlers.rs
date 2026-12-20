@@ -67,6 +67,57 @@ pub(crate) async fn set_tenant_context(conn: &mut sqlx::PgConnection, env_id: Uu
 /// so a call made on a tenant's behalf names the tenant here.
 pub(crate) const TARGET_ENV_HEADER: &str = "x-sentin8-target-env-id";
 
+/// Resolve the tenant env a request operates on, honouring an explicit
+/// target env on the platform tenancy contract
+/// ([`TARGET_ENV_HEADER`]).
+///
+/// - No target named → the caller's own env (the token claims). This is the
+///   existing path and is unchanged.
+/// - Target equal to the caller's env → the same thing.
+/// - Target different → only a **certificate-authenticated workload**
+///   (`a.workload` is the authorization record: the caller is not a person
+///   and may act for any tenant it serves) or an admin scope may cross. A
+///   user token naming another env is refused: cross-env access must come
+///   from a role, never a request field.
+/// - Malformed → 400, never a silent fallback to the caller's env.
+///
+/// The tenant is DATA on the request, never derived from a hostname
+/// (AGENTS.md: "Services read these headers - never do their own
+/// hostname-based tenant resolution").
+pub(crate) fn resolve_request_env(
+    a: &crate::auth::AuthContext,
+    headers: &HeaderMap,
+) -> Result<Uuid, (StatusCode, String)> {
+    let requested = headers
+        .get(TARGET_ENV_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(raw) = requested else {
+        return Ok(a.env_id());
+    };
+    let env = Uuid::parse_str(raw).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid target_env_id: {e}"),
+        )
+    })?;
+    if env == a.env_id() {
+        return Ok(env);
+    }
+    let authorized = a.workload.is_some()
+        || a.is_platform_admin()
+        || a.claims.is_org_admin()
+        || a.claims.is_env_admin();
+    if !authorized {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "caller has no role in the target environment".into(),
+        ));
+    }
+    Ok(env)
+}
+
 /// Carry the caller's tenant on an outbound peer request.
 ///
 /// The context marker documents the intent; the target-env header is what
@@ -98,16 +149,17 @@ pub(crate) fn bearer_token_of(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Extended tenant context - passes admin flags +
+/// Extended tenant context for an explicit env - passes admin flags +
 /// Auth user id for holder-scoped RLS on `cardholders`.
-pub(crate) async fn set_tenant_context_ext(
+pub(crate) async fn set_tenant_context_ext_for(
     conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
     auth: &crate::auth::AuthContext,
 ) {
     let _ = sqlx::query(
         "SELECT sentin8_set_tenant_context($1, $2, $3, $4, $5, false, $6, $7, 'payments')",
     )
-    .bind(auth.env_id())
+    .bind(env_id)
     .bind(&auth.claims.sub)
     .bind(&auth.claims.token_tp)
     .bind(&auth.claims.scope)
@@ -116,6 +168,15 @@ pub(crate) async fn set_tenant_context_ext(
     .bind(auth.claims.sentin8_auth_user_uuid())
     .execute(conn)
     .await;
+}
+
+/// Extended tenant context - passes admin flags +
+/// Auth user id for holder-scoped RLS on `cardholders`.
+pub(crate) async fn set_tenant_context_ext(
+    conn: &mut sqlx::PgConnection,
+    auth: &crate::auth::AuthContext,
+) {
+    set_tenant_context_ext_for(conn, auth.env_id(), auth).await;
 }
 
 /// Resolve the caller's `ledger.customers` id for holder callers (§4.3c).
@@ -652,12 +713,16 @@ pub async fn list_payments(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:read"),
     )
     .await?;
+    // The tenant this read is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let rows = sqlx::query(
         r#"SELECT id, instruction_id, payment_type, amount, currency, status, created_at
-             FROM payments ORDER BY created_at DESC LIMIT 100"#,
+             FROM payments WHERE env_id = $1 ORDER BY created_at DESC LIMIT 100"#,
     )
+    .bind(env_id)
     .fetch_all(&mut *conn)
     .await
     .map_err(err_db)?;
@@ -690,13 +755,17 @@ pub async fn get_payment(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:read"),
     )
     .await?;
+    // The tenant this read is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let row = sqlx::query(
         r#"SELECT id, instruction_id, payment_type, amount, currency, status, created_at
-             FROM payments WHERE id = $1"#,
+             FROM payments WHERE id = $1 AND env_id = $2"#,
     )
     .bind(id)
+    .bind(env_id)
     .fetch_one(&mut *conn)
     .await
     .map_err(err_db)?;
@@ -6991,6 +7060,89 @@ mod tests {
         let req: UpdateInstructionInternalRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.state.as_deref(), Some("completed"));
         assert!(req.output.is_none());
+    }
+
+    // -----------------------------------------------------------------
+    // The platform per-request tenancy contract
+    // -----------------------------------------------------------------
+
+    fn auth_context(env_id: Uuid, workload: bool) -> crate::auth::AuthContext {
+        crate::auth::AuthContext {
+            claims: sentin8::auth::client::VerifiedClaims {
+                sub: if workload { "m2m-switch" } else { "user-1" }.to_string(),
+                iss: "https://auth.invalid".to_string(),
+                aud: String::new(),
+                jti: "j".to_string(),
+                iat: 0,
+                exp: i64::MAX,
+                token_tp: if workload { "m2m" } else { "access" }.to_string(),
+                scope: String::new(),
+                env_id: Some(env_id.to_string()),
+                email: None,
+                act: None,
+                vertical: None,
+                service_type: None,
+            },
+            workload: workload.then(|| sentin8::auth::client::WorkloadIdentity {
+                workload: "switch".to_string(),
+                scopes: Vec::new(),
+                vertical: None,
+                service_type: None,
+                thumbprint: "t".to_string(),
+            }),
+        }
+    }
+
+    fn target_headers(target: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(t) = target {
+            headers.insert(TARGET_ENV_HEADER, t.parse().expect("a header value"));
+        }
+        headers
+    }
+
+    #[test]
+    fn no_target_resolves_the_callers_own_env() {
+        let own = Uuid::new_v4();
+        let env = resolve_request_env(&auth_context(own, false), &target_headers(None))
+            .expect("own env resolves");
+        assert_eq!(env, own);
+    }
+
+    #[test]
+    fn a_certificate_workload_may_name_another_tenant() {
+        let own = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let env = resolve_request_env(
+            &auth_context(own, true),
+            &target_headers(Some(&target.to_string())),
+        )
+        .expect("a workload may cross");
+        assert_eq!(env, target);
+    }
+
+    #[test]
+    fn a_user_token_may_not_name_another_tenant() {
+        let own = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let refusal = resolve_request_env(
+            &auth_context(own, false),
+            &target_headers(Some(&target.to_string())),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn a_malformed_target_is_a_400_not_a_silent_fallback() {
+        let own = Uuid::new_v4();
+        let refusal = resolve_request_env(
+            &auth_context(own, true),
+            &target_headers(Some("production")),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::BAD_REQUEST);
+        assert!(refusal.1.contains("invalid target_env_id"), "{}", refusal.1);
     }
 }
 

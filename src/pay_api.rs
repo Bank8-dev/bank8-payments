@@ -44,7 +44,8 @@ use uuid::Uuid;
 use crate::auth;
 use crate::event_streaming::{self, ResourceType};
 use crate::handlers::{
-    bearer_token_of, err_db, set_tenant_context, AppState, EncryptedSessionResponse,
+    bearer_token_of, err_db, resolve_request_env, set_tenant_context, AppState,
+    EncryptedSessionResponse,
 };
 use crate::routes_missing::{CardReplaceAck, FileSubmitAck};
 
@@ -639,14 +640,17 @@ pub async fn create_payee(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:write"),
     )
     .await?;
+    // The tenant this write is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let row = sqlx::query(
         r#"INSERT INTO payees (env_id, name, payee_type, status, account_identifier, metadata)
            VALUES ($1, $2, $3, 'active', $4, $5)
            RETURNING id, name, payee_type, status, account_identifier, metadata, created_at"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(&req.name)
     .bind(&req.payee_type)
     .bind(req.account_identifier.as_deref())
@@ -657,7 +661,7 @@ pub async fn create_payee(
     let payee_id: Uuid = row.get("id");
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::Payment,
         &payee_id.to_string(),
         "payee_created",
@@ -705,8 +709,11 @@ pub async fn list_payees(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:read"),
     )
     .await?;
+    // The tenant this read is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let rows = sqlx::query(
         r#"SELECT id, name, payee_type, status, account_identifier, metadata, created_at
              FROM payees
@@ -715,7 +722,7 @@ pub async fn list_payees(
               AND ($3::text IS NULL OR name ILIKE '%' || $3 || '%')
             ORDER BY created_at DESC LIMIT 100"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(q.status.as_deref())
     .bind(q.q.as_deref())
     .fetch_all(&mut *conn)
@@ -748,14 +755,17 @@ pub async fn get_payee(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:read"),
     )
     .await?;
+    // The tenant this read is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let row = sqlx::query(
         r#"SELECT id, name, payee_type, status, account_identifier, metadata, created_at
              FROM payees WHERE id = $1 AND env_id = $2"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(err_db)?
@@ -801,8 +811,11 @@ pub async fn update_payee(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:write"),
     )
     .await?;
+    // The tenant this write is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let row = sqlx::query(
         r#"UPDATE payees SET
                name = COALESCE($2, name),
@@ -818,14 +831,14 @@ pub async fn update_payee(
     .bind(req.status.as_deref())
     .bind(req.account_identifier.as_deref())
     .bind(req.metadata.as_ref())
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(err_db)?
     .ok_or((StatusCode::NOT_FOUND, format!("payee {id} not found")))?;
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::Payment,
         &id.to_string(),
         "payee_updated",
@@ -866,8 +879,11 @@ pub async fn search_payees(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:read"),
     )
     .await?;
+    // The tenant this read is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let name_filter = body.get("name").and_then(|v| v.as_str());
     let status_filter = body.get("status").and_then(|v| v.as_str());
     let rows = sqlx::query(
@@ -878,7 +894,7 @@ pub async fn search_payees(
               AND ($3::text IS NULL OR status = $3)
             ORDER BY created_at DESC LIMIT 100"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(name_filter)
     .bind(status_filter)
     .fetch_all(&mut *conn)
@@ -4609,15 +4625,18 @@ pub async fn create_scheduled_payment(
         sentin8::shield::EvalTarget::new("bank8:payments:scheduled-payments:write"),
     )
     .await?;
+    // The tenant this write is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let row = sqlx::query(
         r#"INSERT INTO scheduled_payments
              (env_id, account_id, amount, currency, schedule_type, recurrence_rule, next_run_at, status)
            VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, now() + INTERVAL '1 day'), 'active')
            RETURNING id, account_id, amount, currency, schedule_type, next_run_at, status, created_at"#,
     )
-    .bind(a.env_id()).bind(req.account_id).bind(req.amount).bind(&req.currency)
+    .bind(env_id).bind(req.account_id).bind(req.amount).bind(&req.currency)
     .bind(&req.schedule_type).bind(req.recurrence_rule).bind(req.start_at)
     .fetch_one(&mut *conn)
     .await
@@ -4625,7 +4644,7 @@ pub async fn create_scheduled_payment(
     let sp_id: Uuid = row.get("id");
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::PaymentInstrument,
         &sp_id.to_string(),
         "created",
@@ -4673,13 +4692,16 @@ pub async fn list_scheduled_payments(
         sentin8::shield::EvalTarget::new("bank8:payments:scheduled-payments:read"),
     )
     .await?;
+    // The tenant this read is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let rows = sqlx::query(
         r#"SELECT id, account_id, amount, currency, schedule_type, next_run_at, status, created_at
              FROM scheduled_payments WHERE env_id = $1 ORDER BY created_at DESC LIMIT 200"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_all(&mut *conn)
     .await
     .map_err(err_db)?;
@@ -4725,14 +4747,17 @@ pub async fn get_scheduled_payment(
         sentin8::shield::EvalTarget::new("bank8:payments:scheduled-payments:read"),
     )
     .await?;
+    // The tenant this read is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let row = sqlx::query(
         r#"SELECT id, account_id, amount, currency, schedule_type, next_run_at, status, created_at
              FROM scheduled_payments WHERE id = $1 AND env_id = $2"#,
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(err_db)?
@@ -4778,12 +4803,15 @@ pub async fn cancel_scheduled_payment(
         sentin8::shield::EvalTarget::new("bank8:payments:scheduled-payments:write"),
     )
     .await?;
+    // The tenant this write is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let updated = sqlx::query(
         "UPDATE scheduled_payments SET status = 'cancelled', updated_at = now() WHERE id = $1 AND env_id = $2",
     )
-    .bind(id).bind(a.env_id())
+    .bind(id).bind(env_id)
     .execute(&mut *conn)
     .await
     .map_err(err_db)?
@@ -4796,7 +4824,7 @@ pub async fn cancel_scheduled_payment(
     }
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::PaymentInstrument,
         &id.to_string(),
         "cancelled",
@@ -4827,12 +4855,15 @@ async fn fast_forward_scheduled_inner(
         sentin8::shield::EvalTarget::new("bank8:payments:scheduled-payments:write"),
     )
     .await?;
+    // The tenant this write is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut tx, a.env_id()).await;
+    set_tenant_context(&mut tx, env_id).await;
     let sp = sqlx::query(
         "SELECT id, account_id, amount, currency, schedule_type, next_run_at FROM scheduled_payments WHERE id = $1 AND env_id = $2 AND status = 'active'",
     )
-    .bind(id).bind(a.env_id())
+    .bind(id).bind(env_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(err_db)?
@@ -4847,7 +4878,7 @@ async fn fast_forward_scheduled_inner(
         r#"INSERT INTO instructions (env_id, state, correlation_id, input)
            VALUES ($1, 'awaiting_input', $2, $3) RETURNING id"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(serde_json::json!({ "scheduled_payment_id": id }))
     .bind(serde_json::json!({
         "payload_type": "CreditTransferInitiation",
@@ -4868,14 +4899,14 @@ async fn fast_forward_scheduled_inner(
     sqlx::query(
         "UPDATE scheduled_payments SET next_run_at = COALESCE(next_run_at, now()) + INTERVAL '1 month', updated_at = now() WHERE id = $1 AND env_id = $2",
     )
-    .bind(id).bind(a.env_id())
+    .bind(id).bind(env_id)
     .execute(&mut *tx)
     .await
     .map_err(err_db)?;
     tx.commit().await.map_err(err_db)?;
     let _ = event_streaming::emit_event_tx(
         &state.pool,
-        a.env_id(),
+        env_id,
         ResourceType::PaymentInstrument,
         &id.to_string(),
         "fast_forwarded",
@@ -6203,13 +6234,16 @@ pub async fn delete_payee(
         sentin8::shield::EvalTarget::new("bank8:payments:payments:write"),
     )
     .await?;
+    // The tenant this write is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     let updated = sqlx::query(
         "UPDATE payees SET status = 'removed', updated_at = now() WHERE id = $1 AND env_id = $2",
     )
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .execute(&mut *conn)
     .await
     .map_err(err_db)?
@@ -6219,7 +6253,7 @@ pub async fn delete_payee(
     }
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::Payment,
         &id.to_string(),
         "payee_removed",

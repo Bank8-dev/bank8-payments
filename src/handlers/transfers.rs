@@ -32,7 +32,9 @@ use uuid::Uuid;
 
 use crate::auth;
 use crate::event_streaming::{self, ResourceType};
-use crate::handlers::{bearer_token_of, err_db, set_tenant_context_ext, AppState};
+use crate::handlers::{
+    bearer_token_of, err_db, resolve_request_env, set_tenant_context_ext_for, AppState,
+};
 use crate::transfers;
 
 /// How long the transfer may take to reach the ledger.
@@ -153,7 +155,9 @@ pub async fn create_transfer(
 
     let plan = transfers::plan_transfer(&req.scheme, &req.amount, &req.currency)
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    let env_id = a.env_id();
+    // The tenant this transfer is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let idempotency_key = req
         .idempotency_key
         .clone()
@@ -161,7 +165,7 @@ pub async fn create_transfer(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut tx, &a).await;
+    set_tenant_context_ext_for(&mut tx, env_id, &a).await;
 
     // A repeated key returns the recorded transfer: no second money movement.
     let existing = sqlx::query(&format!(
@@ -331,7 +335,7 @@ pub async fn create_transfer(
     };
 
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut tx, &a).await;
+    set_tenant_context_ext_for(&mut tx, env_id, &a).await;
     let (status, error_message, posting_id) = match posted {
         Ok(posting_id) => ("posted", None, posting_id),
         Err(reason) => ("failed", Some(reason), None),
@@ -407,13 +411,16 @@ pub async fn get_transfer(
         sentin8::shield::EvalTarget::new("bank8:payments:transfers:read"),
     )
     .await?;
+    // The tenant this read is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut conn, &a).await;
+    set_tenant_context_ext_for(&mut conn, env_id, &a).await;
     let row = sqlx::query(&format!(
         "SELECT {TRANSFER_COLUMNS} FROM transfers WHERE id = $1 AND env_id = $2"
     ))
     .bind(id)
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(err_db)?
@@ -448,15 +455,18 @@ pub async fn list_transfers(
     )
     .await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    // The tenant this read is for: the caller's own env, or the tenant a
+    // service caller names on the platform tenancy contract.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut conn, &a).await;
+    set_tenant_context_ext_for(&mut conn, env_id, &a).await;
     let rows = sqlx::query(&format!(
         r#"SELECT {TRANSFER_COLUMNS} FROM transfers
             WHERE env_id = $1
               AND ($2::uuid IS NULL OR from_account_id = $2)
             ORDER BY created_at DESC LIMIT $3"#
     ))
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(q.from_account_id)
     .bind(limit)
     .fetch_all(&mut *conn)
@@ -558,7 +568,7 @@ async fn emit_transfer_event(
     a: &crate::auth::AuthContext,
 ) {
     if let Ok(mut tx) = state.pool.begin().await {
-        set_tenant_context_ext(&mut tx, a).await;
+        set_tenant_context_ext_for(&mut tx, env_id, a).await;
         let after = serde_json::to_value(transfer).ok();
         let _ = event_streaming::emit_event_tx(
             &mut *tx,

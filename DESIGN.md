@@ -768,7 +768,13 @@ sequenceDiagram
   the proxy-back endpoints verify the Flow/Func M2M bearer and
   cross-check the workflow env.
 - **Tenant**: token claims + RLS context per connection; explicit
-  `WHERE env_id` clauses everywhere.
+  `WHERE env_id` clauses everywhere. A peer service calling on a tenant's
+  behalf names the tenant on the platform tenancy contract
+  (`x-sentin8-target-env-id`); the handlers resolve it through
+  `resolve_request_env` (the caller's own env when absent, a
+  certificate-authenticated workload or an admin scope may cross, a
+  malformed target is 400). The tenant is DATA on the request, never
+  derived from a hostname.
 - **Idempotency**: instruction `(env_id, idempotency_key)` unique
   (duplicates return the original); outbox row id = produce key;
   state-machine guards make re-drive effectively-once.
