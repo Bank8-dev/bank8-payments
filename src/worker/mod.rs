@@ -205,10 +205,29 @@ async fn sse_consume_loop(state: Arc<WorkerState>) {
                 };
 
                 let message_id = msg["message_id"].as_str().unwrap_or("").to_string();
+                let event_type = msg["event_type"].as_str().unwrap_or("").to_string();
                 let payload = &msg["payload"];
                 // The envelope carries the producer's tenant env - the RLS
                 // context for this event's instruction writes (design §5).
                 let env_id = msg["env_id"].as_str().unwrap_or("").to_string();
+
+                // The `payments` stream family carries every payment resource
+                // (cards, cardholders, rules, files...). Only instruction
+                // events drive the re-drive loop; anything else on the family
+                // is acknowledged without work - an unrecognised event is
+                // not an error.
+                if !is_instruction_event(&event_type) {
+                    tracing::debug!(
+                        event_type = %event_type,
+                        message_id = %message_id,
+                        "payments-worker: ignoring non-instruction event"
+                    );
+                    let _ = state
+                        .bus
+                        .ack(&stream_family, &consumer_group, &message_id)
+                        .await;
+                    continue;
+                }
 
                 match process_instruction(&state, &env_id, payload).await {
                     Ok(()) => {
@@ -246,7 +265,8 @@ async fn sse_consume_loop(state: Arc<WorkerState>) {
 }
 
 /// Process one instruction event (- real re-drive semantics).
-/// The event payload carries `instruction_id`. The worker:
+/// The event payload is the canonical `EventPayload` envelope; the
+/// instruction id is its `resource_id`. The worker:
 /// 1. Skips terminal instructions (idempotent redelivery).
 /// 2. Marks the instruction `processing` (guarded against terminal states).
 /// 3. Looks up the Flow workflow for the `payments` domain and re-drives it:
@@ -265,8 +285,14 @@ async fn process_instruction(
     env_id: &str,
     payload: &serde_json::Value,
 ) -> Result<(), String> {
-    let instruction_id = instruction_id_from_payload(payload)
-        .ok_or_else(|| "missing instruction_id in event payload".to_string())?;
+    let Some(instruction_id) = instruction_id_from_payload(payload) else {
+        // A malformed instruction event cannot be re-driven; skip it instead
+        // of nacking it into an endless retry loop.
+        tracing::debug!(
+            "payments-worker: instruction event without a parseable resource_id - skipped"
+        );
+        return Ok(());
+    };
 
     // Tenant context is per-event, transaction-local: the Bus message
     // carries the producer's env, and the FORCE-RLS policies on
@@ -364,6 +390,18 @@ async fn process_instruction(
             tracing::debug!(instruction_id = %instruction_id, "flow workflow already in flight");
         }
         None => {
+            // The creation event rides the INSERT transaction while the
+            // handler delegates the Flow workflow right after commit, so a
+            // `created` event can arrive before the workflow row exists.
+            // Leave that instruction to the engine's own execution of the
+            // workflow; do not fail it on a race.
+            if payload.get("operation").and_then(|v| v.as_str()) == Some("created") {
+                tracing::debug!(
+                    instruction_id = %instruction_id,
+                    "flow workflow not visible yet for a freshly created instruction; leaving it to the handler"
+                );
+                return Ok(());
+            }
             // No Flow workflow exists (e.g. an instruction created without
             // inline logic). It cannot execute without one - fail it
             // explicitly instead of marking it completed.
@@ -430,10 +468,17 @@ fn parse_sse_data_line(line: &str) -> Option<&str> {
     line.strip_prefix("data: ")
 }
 
-/// Extract and parse `instruction_id` from an event payload.
+/// Returns true for the instruction event family this worker consumes:
+/// `bank8:payments:instruction:<operation>`.
+fn is_instruction_event(event_type: &str) -> bool {
+    event_type.starts_with("bank8:payments:instruction:")
+}
+
+/// Extract and parse the instruction id from a canonical `EventPayload`
+/// envelope (the `resource_id` field).
 fn instruction_id_from_payload(payload: &serde_json::Value) -> Option<Uuid> {
     payload
-        .get("instruction_id")
+        .get("resource_id")
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s).ok())
 }
@@ -467,12 +512,35 @@ mod tests {
         assert!(!is_terminal_instruction_state("complete"));
     }
 
+    // ── is_instruction_event ─────────────────────────────────────────────
+
+    #[test]
+    fn instruction_events_recognized() {
+        assert!(is_instruction_event("bank8:payments:instruction:created"));
+        assert!(is_instruction_event("bank8:payments:instruction:retried"));
+        assert!(is_instruction_event("bank8:payments:instruction:cancelled"));
+    }
+
+    #[test]
+    fn foreign_events_not_recognized() {
+        assert!(!is_instruction_event("bank8:payments:card:created"));
+        assert!(!is_instruction_event("bank8:payments:cardholder:created"));
+        assert!(!is_instruction_event("bank8:payments:payment:updated"));
+        assert!(!is_instruction_event("payments"));
+        assert!(!is_instruction_event(""));
+    }
+
     // ── instruction_id_from_payload ──────────────────────────────────────
 
     #[test]
-    fn instruction_id_parsed_from_payload() {
+    fn instruction_id_parsed_from_resource_id() {
         let id = uuid::Uuid::new_v4();
-        let payload = serde_json::json!({"instruction_id": id.to_string()});
+        let payload = serde_json::json!({
+            "event_id": uuid::Uuid::new_v4().to_string(),
+            "resource_id": id.to_string(),
+            "resource_type": "instruction",
+            "operation": "created"
+        });
         assert_eq!(instruction_id_from_payload(&payload), Some(id));
     }
 
@@ -484,14 +552,14 @@ mod tests {
 
     #[test]
     fn instruction_id_invalid_uuid_returns_none() {
-        let payload = serde_json::json!({"instruction_id": "not-a-uuid"});
+        let payload = serde_json::json!({"resource_id": "not-a-uuid"});
         assert_eq!(instruction_id_from_payload(&payload), None);
     }
 
     #[test]
     fn instruction_id_wrong_json_type_returns_none() {
         // Numeric id (not a string) must not panic - returns None.
-        let payload = serde_json::json!({"instruction_id": 42});
+        let payload = serde_json::json!({"resource_id": 42});
         assert_eq!(instruction_id_from_payload(&payload), None);
     }
 

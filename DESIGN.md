@@ -64,6 +64,12 @@ Shell-owned boot (pool, Shield engine, outbox relay on
 **one service-spawned task**: the embedded re-drive worker (`worker::spawn`
 - a Bus SSE consumer on the `payments` family that turns
 `bank8:payments:instruction:*` events into Flow resume/retry calls).
+The family carries every payment resource; the worker acknowledges any
+non-instruction event without work. It reads the instruction id from the
+canonical `EventPayload` envelope (`resource_id`), and matches the Flow
+workflow by a correlation equal to that instruction id (the workflow is
+created with `correlation_id = instruction id`; the instruction's own
+`correlation_id` column carries the caller's business correlation).
 
 ```mermaid
 graph TD
@@ -792,6 +798,8 @@ flowchart TD
 - **Flow outage at creation**: request fails, nothing committed.
 - **Step failure**: state=failed with reason; retry re-drives via the
   embedded worker → Flow `retry_workflow`.
+- **Malformed or non-instruction event**: acknowledged and skipped - a
+  message that carries no `resource_id` is never nacked into a retry loop.
 - **Worker task death**: messages stay pending in the consumer group;
   redelivery after process restart.
 

@@ -216,7 +216,7 @@ operations plus specific flows:
 
 | Event | Consumer behaviour |
 |---|---|
-| `bank8:payments:instruction:*` (own family, SSE) | The embedded re-drive worker turns instruction events into Flow resume/retry - terminal states are skipped (idempotent) |
+| `bank8:payments:instruction:*` (own family, SSE) | The embedded re-drive worker turns instruction events into Flow resume/retry - terminal states are skipped (idempotent); every other event on the family is acknowledged without work |
 
 ## 5. Business Rules & Invariants
 

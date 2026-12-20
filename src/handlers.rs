@@ -407,7 +407,11 @@ pub async fn create_instruction(
             logic,
             input: req.input.clone(),
             callback_config: callback,
-            correlation_id: req.correlation_id.clone(),
+            // The workflow correlation is the instruction id (design §2): the
+            // embedded re-drive worker looks the workflow up by that
+            // correlation, and the instruction's own `correlation_id` column
+            // carries the caller's business correlation.
+            correlation_id: Some(instruction_id.to_string()),
         };
         let _ = client.create_workflow(&sentin8_flow_req).await;
     }
