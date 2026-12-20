@@ -4496,8 +4496,12 @@ pub async fn create_cardholder(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
+    // The tenant this request is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator for a tenant
+    // names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut *conn, &a).await;
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
     let sql = format!(
         r#"INSERT INTO cardholders
                (env_id, customer_id, first_name, last_name, status)
@@ -4505,7 +4509,7 @@ pub async fn create_cardholder(
            RETURNING {CARDHOLDER_COLUMN_LIST}"#
     );
     let row = sqlx::query(&sql)
-        .bind(a.env_id())
+        .bind(env_id)
         .bind(req.customer_id)
         .bind(req.first_name.as_deref())
         .bind(req.last_name.as_deref())
@@ -4516,7 +4520,7 @@ pub async fn create_cardholder(
 
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::Cardholder,
         &cardholder_id.to_string(),
         "created",
@@ -4560,8 +4564,12 @@ pub async fn list_cardholders(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
+    // The tenant this request is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator for a tenant
+    // names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut *conn, &a).await;
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
     let env_wide = cardholders_env_wide(&a);
     let forced_customer_id = if env_wide {
         None
@@ -4613,8 +4621,12 @@ pub async fn get_cardholder(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
+    // The tenant this request is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator for a tenant
+    // names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut *conn, &a).await;
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
     let sql = format!("SELECT {CARDHOLDER_COLUMN_LIST} FROM cardholders WHERE id = $1");
     let row = sqlx::query(&sql)
         .bind(id)
@@ -4781,6 +4793,10 @@ pub async fn create_card(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
+    // The tenant this request is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator for a tenant
+    // names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut *conn, a.env_id()).await;
 
@@ -4825,7 +4841,7 @@ pub async fn create_card(
            RETURNING {CARD_COLUMN_LIST}"#
     );
     let row = sqlx::query(&sql)
-        .bind(a.env_id())
+        .bind(env_id)
         .bind(req.cardholder_id)
         .bind(req.card_product_id)
         .bind(pan_last_digits.as_deref())
@@ -4840,7 +4856,7 @@ pub async fn create_card(
 
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::Card,
         &card_id.to_string(),
         "created",
@@ -4880,8 +4896,12 @@ pub async fn list_cards(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
+    // The tenant this request is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator for a tenant
+    // names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context(&mut *conn, env_id).await;
     // A holder sees only their OWN cards. The `cards` policy scopes by
     // environment, not by cardholder, so the service binds the list to the
     // caller's customer here - the same rule as `list_cardholders`. A
@@ -4939,11 +4959,15 @@ pub async fn get_card(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
+    // The tenant this request is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator for a tenant
+    // names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     // The extended context plus an explicit ownership check: `cards` row
     // security scopes by ENVIRONMENT only, so the service layer binds a
     // single card to its owner (staff with environment-wide access pass).
-    set_tenant_context_ext(&mut conn, &a).await;
+    set_tenant_context_ext_for(&mut conn, env_id, &a).await;
     require_own_card(&mut conn, &a, id).await?;
     let sql = format!("SELECT {CARD_COLUMN_LIST} FROM cards WHERE id = $1");
     let row = sqlx::query(&sql)
@@ -5526,8 +5550,12 @@ pub async fn create_card_product(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
+    // The tenant this write/read is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator for a tenant
+    // names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
     let sql = format!(
         r#"INSERT INTO card_products
                (env_id, name, type, status, account_range_id, configuration)
@@ -5535,7 +5563,7 @@ pub async fn create_card_product(
            RETURNING {CARD_PRODUCT_COLUMN_LIST}"#
     );
     let row = sqlx::query(&sql)
-        .bind(a.env_id())
+        .bind(env_id)
         .bind(&req.name)
         .bind(&req.r#type)
         .bind(req.account_range_id)
@@ -5551,7 +5579,7 @@ pub async fn create_card_product(
 
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::Card,
         &card_product_id.to_string(),
         "created",
@@ -5592,8 +5620,12 @@ pub async fn list_card_products(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
+    // The tenant this write/read is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator for a tenant
+    // names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
     let sql = format!(
         "SELECT {CARD_PRODUCT_COLUMN_LIST} FROM card_products WHERE status = 'active' ORDER BY created_at DESC LIMIT 100"
     );
@@ -5629,8 +5661,12 @@ pub async fn get_card_product(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:read"),
     )
     .await?;
+    // The tenant this write/read is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator for a tenant
+    // names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
     let sql = format!("SELECT {CARD_PRODUCT_COLUMN_LIST} FROM card_products WHERE id = $1");
     let row = sqlx::query(&sql)
         .bind(id)

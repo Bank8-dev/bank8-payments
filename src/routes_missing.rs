@@ -30,7 +30,10 @@ use crate::auth;
 use crate::cards::CardTokenResponse;
 use crate::event_streaming::{self, ResourceType};
 use crate::handlers::LogicResponse;
-use crate::handlers::{bearer_token_of, err_db, set_tenant_context, AppState};
+use crate::handlers::{
+    bearer_token_of, err_db, resolve_request_env, set_tenant_context, set_tenant_context_ext_for,
+    AppState,
+};
 
 // ── Card lifecycle operations (§5.4) ────────────────────────────────────
 
@@ -68,9 +71,13 @@ pub async fn activate_card(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
+    // The tenant the request is for: the platform's per-request tenancy carrier
+    // (`x-sentin8-target-env-id`) when a peer or an operator for a tenant names
+    // one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
-    crate::cards::activate_card(&mut *conn, a.env_id(), id, &a.subject())
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
+    crate::cards::activate_card(&mut *conn, env_id, id, &a.subject())
         .await
         .map_err(map_card_err)?;
     // The history is not only the audit row: the world that watches the card
@@ -78,7 +85,7 @@ pub async fn activate_card(
     // through the outbox, committed ATOMICALLY with the state change.
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::Card,
         &id.to_string(),
         "activated",
@@ -123,14 +130,18 @@ pub async fn freeze_card(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
+    // The tenant the request is for: the platform's per-request tenancy carrier
+    // (`x-sentin8-target-env-id`) when a peer or an operator for a tenant names
+    // one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
-    crate::cards::freeze_card(&mut *conn, a.env_id(), id, &a.subject())
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
+    crate::cards::freeze_card(&mut *conn, env_id, id, &a.subject())
         .await
         .map_err(map_card_err)?;
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::Card,
         &id.to_string(),
         "frozen",
@@ -175,14 +186,18 @@ pub async fn unfreeze_card(
         sentin8::shield::EvalTarget::new("bank8:payments:cards:write"),
     )
     .await?;
+    // The tenant the request is for: the platform's per-request tenancy carrier
+    // (`x-sentin8-target-env-id`) when a peer or an operator for a tenant names
+    // one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
-    crate::cards::unfreeze_card(&mut *conn, a.env_id(), id, &a.subject())
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
+    crate::cards::unfreeze_card(&mut *conn, env_id, id, &a.subject())
         .await
         .map_err(map_card_err)?;
     let _ = event_streaming::emit_event_tx(
         &mut *conn,
-        a.env_id(),
+        env_id,
         ResourceType::Card,
         &id.to_string(),
         "unfrozen",

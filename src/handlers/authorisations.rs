@@ -27,8 +27,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    auth, bearer_token_of, err_db, event_streaming, set_tenant_context, set_tenant_context_ext,
-    AppState,
+    auth, bearer_token_of, err_db, event_streaming, resolve_request_env, set_tenant_context,
+    set_tenant_context_ext_for, AppState,
 };
 use crate::authorisation_switch::{
     self as switch, AuthorisationAnswer, AuthorisationRequest, CardFacts, CreditVerdict, Decision,
@@ -763,8 +763,8 @@ async fn run(
     a: &auth::AuthContext,
     req: &AuthorisationRequest,
     deadline: &switch::Deadline,
+    env_id: Uuid,
 ) -> Result<Outcome, (StatusCode, String)> {
-    let env_id = a.env_id();
     let latency = || deadline.elapsed().as_millis() as i32;
     let decline = |reason| switch::local_decline(req, reason, latency());
 
@@ -777,7 +777,7 @@ async fn run(
 
     let external_ref = req.external_ref.trim().to_string();
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut tx, a).await;
+    set_tenant_context_ext_for(&mut tx, env_id, a).await;
 
     // A repeated reference returns the recorded answer: no second decision,
     // no second hold.
@@ -1206,13 +1206,17 @@ pub async fn authorise(
         sentin8::shield::EvalTarget::new("bank8:payments:authorisations:write"),
     )
     .await?;
+    // The tenant the request is for: the platform's per-request tenancy
+    // carrier (`x-sentin8-target-env-id`) when a peer or an operator acting
+    // for a tenant names one, else the caller's own env.
+    let env_id = resolve_request_env(&a, &headers)?;
 
-    let outcome = run(&state, &a, &req, &deadline).await?;
+    let outcome = run(&state, &a, &req, &deadline, env_id).await?;
 
     // Write once, after the network calls: the record, its audit row and
     // its event on one transaction.
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut tx, &a).await;
+    set_tenant_context_ext_for(&mut tx, env_id, &a).await;
     // Track the card's holder and whether this pass produced the answer (a
     // repeated reference is not a new decision and sends no second notice).
     let mut notice_holder: Option<Uuid> = None;
@@ -1229,7 +1233,7 @@ pub async fn authorise(
             );
             record(
                 &mut tx,
-                a.env_id(),
+                env_id,
                 &a.subject(),
                 publisher,
                 &req,
@@ -1239,7 +1243,7 @@ pub async fn authorise(
             .await?
         }
         Outcome::Unrecorded { answer } => {
-            audit_row(&mut tx, a.env_id(), &a.subject(), None, &req, &answer).await?;
+            audit_row(&mut tx, env_id, &a.subject(), None, &req, &answer).await?;
             answer
         }
     };
@@ -1251,7 +1255,7 @@ pub async fn authorise(
     if freshly_decided {
         if let Some(holder) = notice_holder {
             let (subject, body) = crate::notices::decision_notice(&answer);
-            send_customer_notice(&state, a.env_id(), holder, &subject, &body).await;
+            send_customer_notice(&state, env_id, holder, &subject, &body).await;
         }
     }
 
@@ -1292,9 +1296,10 @@ pub async fn get_authorisation(
         sentin8::shield::EvalTarget::new("bank8:payments:authorisations:read"),
     )
     .await?;
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut tx, &a).await;
-    let answer = recorded_answer(&mut tx, a.env_id(), reference.trim())
+    set_tenant_context_ext_for(&mut tx, env_id, &a).await;
+    let answer = recorded_answer(&mut tx, env_id, reference.trim())
         .await?
         .ok_or((
             StatusCode::NOT_FOUND,
@@ -1330,13 +1335,14 @@ pub async fn list_card_authorisations(
         sentin8::shield::EvalTarget::new("bank8:payments:authorisations:read"),
     )
     .await?;
+    let env_id = resolve_request_env(&a, &headers)?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context_ext(&mut tx, &a).await;
+    set_tenant_context_ext_for(&mut tx, env_id, &a).await;
     let rows = sqlx::query(&format!(
         "SELECT {ANSWER_COLUMNS} FROM card_authorisations WHERE env_id = $1 AND card_id = $2 \
          ORDER BY created_at DESC LIMIT 200"
     ))
-    .bind(a.env_id())
+    .bind(env_id)
     .bind(id)
     .fetch_all(&mut *tx)
     .await
@@ -1575,7 +1581,7 @@ pub async fn capture(
         sentin8::shield::EvalTarget::new("bank8:payments:authorisations:write"),
     )
     .await?;
-    let env_id = a.env_id();
+    let env_id = resolve_request_env(&a, &headers)?;
     let capture_ref = req.capture_ref.trim().to_string();
     let reference = reference.trim().to_string();
 
@@ -1596,7 +1602,7 @@ pub async fn capture(
     // ledger calls.
     let read = {
         let mut tx = state.pool.begin().await.map_err(err_db)?;
-        set_tenant_context_ext(&mut tx, &a).await;
+        set_tenant_context_ext_for(&mut tx, env_id, &a).await;
         // A repeated capture reference returns the recorded capture.
         let recorded = recorded_capture(&mut tx, env_id, &capture_ref).await?;
         // Nothing is loaded when the capture is already recorded: the
@@ -1643,7 +1649,7 @@ pub async fn capture(
     // two presentments cannot both claim it.
     let claimed = {
         let mut tx = state.pool.begin().await.map_err(err_db)?;
-        set_tenant_context_ext(&mut tx, &a).await;
+        set_tenant_context_ext_for(&mut tx, env_id, &a).await;
         let claimed = sqlx::query(
             r#"UPDATE card_authorisations
                   SET capture_ref = $3, captured_amount = $4, captured_at = now(),
@@ -1743,7 +1749,7 @@ pub async fn capture(
     };
     {
         let mut tx = state.pool.begin().await.map_err(err_db)?;
-        set_tenant_context_ext(&mut tx, &a).await;
+        set_tenant_context_ext_for(&mut tx, env_id, &a).await;
         sqlx::query(
             r#"UPDATE card_authorisations
                   SET capture_state = 'captured', hold_id = $3, hold_released_at = now(),
@@ -1769,7 +1775,7 @@ pub async fn capture(
         // reservation is settled; the draw is owed and a later pass
         // settles it once the decision is known.
         let mut tx = state.pool.begin().await.map_err(err_db)?;
-        set_tenant_context_ext(&mut tx, &a).await;
+        set_tenant_context_ext_for(&mut tx, env_id, &a).await;
         sqlx::query(
             r#"UPDATE card_authorisations
                   SET draw_state = 'owed', settlement_account_id = $3, updated_at = now()
@@ -1810,7 +1816,7 @@ pub async fn capture(
     };
     {
         let mut tx = state.pool.begin().await.map_err(err_db)?;
-        set_tenant_context_ext(&mut tx, &a).await;
+        set_tenant_context_ext_for(&mut tx, env_id, &a).await;
         sqlx::query(
             r#"UPDATE card_authorisations
                   SET draw_state = $3, draw_posting_id = $4, settlement_account_id = $5,
