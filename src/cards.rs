@@ -262,10 +262,10 @@ pub async fn card_pan_key() -> Result<Vec<u8>, String> {
                 .and_then(|v| v.into_string())
                 .map(|k| k.into_bytes())
                 .map_err(|e| format!("card key read-back: {e}"))
-              }
-              Err(other) => Err(format!("card key unavailable: {other}")),
-          }
+        }
+        Err(other) => Err(format!("card key unavailable: {other}")),
     }
+}
 fn new_key_material() -> String {
     use rand::RngCore as _;
     let mut bytes = [0u8; 32];
@@ -283,10 +283,11 @@ fn new_key_material() -> String {
 pub async fn take_card_key_lock(conn: &mut sqlx::PgConnection) -> Result<(), String> {
     // `hashtext` returns INT4; the advisory lock takes INT8, so the cast is
     // explicit rather than left to the driver.
-    let env_tag: i64 = sqlx::query_scalar("SELECT hashtext(sentin8_current_env_id()::text)::bigint")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| e.to_string())?;
+    let env_tag: i64 =
+        sqlx::query_scalar("SELECT hashtext(sentin8_current_env_id()::text)::bigint")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(env_tag)
         .execute(&mut *conn)

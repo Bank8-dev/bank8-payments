@@ -77,8 +77,7 @@ async fn test_pool() -> Option<sqlx::PgPool> {
 
 fn handler_src() -> String {
     std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/handlers/authorisations.rs"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers/authorisations.rs"),
     )
     .expect("authorisations.rs")
 }
@@ -149,11 +148,17 @@ fn a_hold_that_does_not_arrive_never_records_an_approval() {
     // A hold that timed out or was refused turns the approval into a
     // decline: the answer the network may not approve is never assembled.
     assert_eq!(
-        switch::confirm_hold(None, &switch::Deadline::start(std::time::Duration::from_millis(1))),
+        switch::confirm_hold(
+            None,
+            &switch::Deadline::start(std::time::Duration::from_millis(1))
+        ),
         Err(switch::DeclineReason::HoldNotPlaced)
     );
     assert_eq!(
-        switch::confirm_hold(None, &switch::Deadline::start(std::time::Duration::from_secs(60))),
+        switch::confirm_hold(
+            None,
+            &switch::Deadline::start(std::time::Duration::from_secs(60))
+        ),
         Err(switch::DeclineReason::HoldNotPlaced)
     );
     assert_eq!(

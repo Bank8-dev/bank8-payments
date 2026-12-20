@@ -33,7 +33,9 @@ const PAN: &str = "4111111111111111";
 fn the_cards_list_is_scoped_to_the_callers_cardholders() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers.rs");
     let text = std::fs::read_to_string(src).expect("handlers.rs");
-    let start = text.find("pub async fn list_cards(").expect("list_cards handler");
+    let start = text
+        .find("pub async fn list_cards(")
+        .expect("list_cards handler");
     let handler = &text[start..];
     let end = handler.find("\n}\n").expect("the handler's end");
     let body = &handler[..end];
