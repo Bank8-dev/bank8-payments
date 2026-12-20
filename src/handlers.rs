@@ -57,6 +57,36 @@ pub(crate) async fn set_tenant_context(conn: &mut sqlx::PgConnection, env_id: Uu
         .bind(env_id).execute(conn).await;
 }
 
+/// The platform's per-request tenancy carrier (the ledger's
+/// `handlers::TARGET_ENV_HEADER`).
+///
+/// Tenancy travels per request while ownership stays per identity
+/// (`sentin8-bus/DESIGN.md` §4.3). The TLS-injected `x-sentin8-env-id` cannot
+/// carry it - the context middleware replaces that header from the Host
+/// mapping, and the platform-plane Host resolves to the SYSTEM environment -
+/// so a call made on a tenant's behalf names the tenant here.
+pub(crate) const TARGET_ENV_HEADER: &str = "x-sentin8-target-env-id";
+
+/// Carry the caller's tenant on an outbound peer request.
+///
+/// The context marker documents the intent; the target-env header is what
+/// the receiving service resolves the tenant from (AGENTS.md: "Services read
+/// these headers - never do their own hostname-based tenant resolution").
+pub(crate) fn with_tenant(
+    request: reqwest::RequestBuilder,
+    env_id: Uuid,
+) -> reqwest::RequestBuilder {
+    let request = sentin8::middleware::attach_context_to(
+        request,
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    request.header(TARGET_ENV_HEADER, env_id.to_string())
+}
+
 /// Extract the caller's bearer token (compact serialization) from request
 /// headers for the inbox `publisher_id_token` column . Returns
 /// `None` when no Authorization header is present.

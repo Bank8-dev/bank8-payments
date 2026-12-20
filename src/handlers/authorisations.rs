@@ -53,18 +53,6 @@ enum Outcome {
 
 // ── Peer calls ─────────────────────────────────────────────────────────────
 
-/// Pin the tenant onto an outbound request. A plain workload transport
-/// carries no tenant of its own, and a call without one lands in the system
-/// environment (DESIGN.md "Outbound calls this service makes").
-fn for_tenant(env_id: Uuid) -> sentin8::middleware::TenantMarker {
-    sentin8::middleware::TenantMarker {
-        env_id: Some(env_id.to_string()),
-        application_id: None,
-        hostname: None,
-        service: None,
-    }
-}
-
 /// Ask the credit engine for the decision. The engine decides; the switch
 /// carries the question and the answer.
 async fn ask_decision(
@@ -86,7 +74,7 @@ async fn ask_decision(
         state.config.lending_url.trim_end_matches('/')
     );
     let request = http.post(&url).json(&body);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     match tokio::time::timeout(budget, request.send()).await {
         Ok(Ok(resp)) => Some(parse_decision(resp).await),
         Ok(Err(e)) => Some(Err(format!("lending unreachable: {e}"))),
@@ -126,7 +114,7 @@ async fn ask_hold(
         "expires_at": (chrono::Utc::now() + crate::cards::AUTH_MAX_AGE).to_rfc3339(),
     });
     let request = http.post(&url).json(&body);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     match tokio::time::timeout(budget, request.send()).await {
         Ok(Ok(resp)) => Some(parse_hold(resp).await),
         Ok(Err(e)) => Some(Err(format!("ledger unreachable: {e}"))),
@@ -445,7 +433,7 @@ async fn ask_funding_legs(
         url.push_str(&format!("&max_rate_age_hours={hours}"));
     }
     let request = http.get(&url);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     match tokio::time::timeout(budget, request.send()).await {
         Ok(Ok(resp)) if resp.status().is_success() => {
             let v: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -528,7 +516,7 @@ async fn post_debit_with_top_up(
         "instructions": instructions,
     });
     let request = http.post(&url).json(&body);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     match tokio::time::timeout(budget, request.send()).await {
         Ok(Ok(resp)) => resp.status().is_success() || resp.status() == StatusCode::CONFLICT,
         Ok(Err(_)) | Err(_) => false,
@@ -551,7 +539,7 @@ async fn ask_availability(
         req.denomination
     );
     let request = http.get(&url);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     match tokio::time::timeout(budget, request.send()).await {
         Ok(Ok(resp)) if resp.status().is_success() => {
             let v: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -604,7 +592,7 @@ async fn post_debit(
         }],
     });
     let request = http.post(&url).json(&body);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     match tokio::time::timeout(budget, request.send()).await {
         Ok(Ok(resp)) => resp.status().is_success() || resp.status() == StatusCode::CONFLICT,
         Ok(Err(_)) | Err(_) => false,
@@ -1002,7 +990,7 @@ async fn sync_hold_to_lending(
     let request = http
         .post(&url)
         .json(&serde_json::json!({ "hold_id": hold_id.to_string() }));
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     let resp = match tokio::time::timeout(HOLD_SYNC_BUDGET, request.send()).await {
         Ok(Ok(resp)) => resp,
         _ => return false,
@@ -1511,7 +1499,7 @@ async fn release_hold(
     let request = http
         .delete(&url)
         .json(&serde_json::json!({ "release_reason": "card_capture" }));
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     let resp = request
         .send()
         .await
@@ -1543,7 +1531,7 @@ async fn place_capture_hold(
         "external_ref": capture_ref,
     });
     let request = http.post(&url).json(&body);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     let resp = request
         .send()
         .await
@@ -1888,7 +1876,7 @@ async fn draw_on_lending(
         "capture_ref": req.capture_ref,
     });
     let request = http.post(&url).json(&body);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     match tokio::time::timeout(DRAW_BUDGET, request.send()).await {
         Ok(Ok(resp)) if resp.status().is_success() => {
             match resp.json::<serde_json::Value>().await {

@@ -110,16 +110,6 @@ fn row_to_transfer(row: &sqlx::postgres::PgRow) -> TransferResponse {
     }
 }
 
-/// Pin the tenant onto an outbound ledger request.
-fn for_tenant(env_id: Uuid) -> sentin8::middleware::TenantMarker {
-    sentin8::middleware::TenantMarker {
-        env_id: Some(env_id.to_string()),
-        application_id: None,
-        hostname: None,
-        service: None,
-    }
-}
-
 /// `POST /v1/transfers` - an outbound transfer to a payee with a scheme
 /// choice (BRD-12).
 ///
@@ -261,8 +251,7 @@ pub async fn create_transfer(
         let url = format!("{ledger}/v1/accounts/{}/owner-match", req.from_account_id);
         let body = serde_json::json!({ "auth_user_id": user_id });
         let request = http.post(&url).json(&body);
-        let request =
-            sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+        let request = crate::handlers::with_tenant(request, env_id);
         let outcome = tokio::time::timeout(LEDGER_BUDGET, request.send()).await;
         let matches = match outcome {
             Ok(Ok(resp)) if resp.status().is_success() => resp
@@ -321,7 +310,7 @@ pub async fn create_transfer(
         "instructions": [instruction],
     });
     let request = http.post(&url).json(&body);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     let posted = match tokio::time::timeout(LEDGER_BUDGET, request.send()).await {
         Ok(Ok(resp)) if resp.status().is_success() => {
             let posting_id = resp
@@ -489,7 +478,7 @@ async fn clearing_account(
         state.config.ledger_url.trim_end_matches('/')
     );
     let request = http.get(&url);
-    let request = sentin8::middleware::attach_context_to(request, None, Some(&for_tenant(env_id)));
+    let request = crate::handlers::with_tenant(request, env_id);
     let resp = match tokio::time::timeout(LEDGER_BUDGET, request.send()).await {
         Ok(Ok(resp)) if resp.status().is_success() => resp,
         Ok(Ok(resp)) => {
