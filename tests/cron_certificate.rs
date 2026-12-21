@@ -575,3 +575,42 @@ fn the_iso20022_card_transaction_simulator_emits_caaa_xml_with_a_header() {
         "the simulator route is served"
     );
 }
+
+#[test]
+fn the_admin_data_plane_reads_the_operators_environment_in_a_transaction() {
+    // The operator console signs its staff user in at the staff auth, so the
+    // token carries the staff env while the browser is on the customer env.
+    // The admin reads resolve the tenant the way the ledger's admin pages do:
+    // the explicit tenancy carrier first, then the TLS-injected env header,
+    // then the token env - and always inside a transaction, because
+    // `set_tenant_context` is transaction-local and a read on an autocommit
+    // connection sees no rows under FORCE RLS.
+    let data = src("src/admin_data.rs");
+    assert!(
+        data.contains("pub(crate) fn admin_env("),
+        "the admin data plane resolves the tenant once, in one helper"
+    );
+    assert!(
+        data.contains("crate::handlers::resolve_request_env(a, headers)"),
+        "the tenancy carrier is honoured before the browser env"
+    );
+    assert!(
+        data.contains("HEADER_ENV_ID"),
+        "the TLS-injected browser env names the managed environment"
+    );
+    assert!(
+        data.contains("SYSTEM_ENV_ID"),
+        "a platform-plane host names no tenant and falls through"
+    );
+    assert!(
+        !data.contains("state.pool.acquire()"),
+        "no admin data read runs on an autocommit connection"
+    );
+    let begins = data.matches("state.pool.begin()").count();
+    let commits = data.matches("conn.commit()").count();
+    assert!(
+        begins >= 4,
+        "every admin data read opens a transaction ({begins})"
+    );
+    assert!(commits >= 4, "every admin data read commits ({commits})");
+}

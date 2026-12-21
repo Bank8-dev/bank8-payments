@@ -7152,6 +7152,32 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_read_uses_the_request_env_over_the_token_env() {
+        // The operator signs in at the staff auth (token env = staff) but
+        // manages the browser's env (TLS header = demo). The card book must
+        // be the demo env's, not an empty staff env.
+        let token_env = Uuid::new_v4();
+        let request_env = Uuid::new_v4();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            sentin8::middleware::context::HEADER_ENV_ID,
+            request_env.to_string().parse().expect("a header value"),
+        );
+        let resolved = crate::admin_data::admin_env(&auth_context(token_env, false), &headers)
+            .expect("the browser env resolves");
+        assert_eq!(resolved, request_env);
+    }
+
+    #[test]
+    fn the_admin_read_falls_back_to_the_token_env_without_a_header() {
+        let token_env = Uuid::new_v4();
+        let resolved =
+            crate::admin_data::admin_env(&auth_context(token_env, false), &HeaderMap::new())
+                .expect("the token env resolves");
+        assert_eq!(resolved, token_env);
+    }
+
+    #[test]
     fn no_target_resolves_the_callers_own_env() {
         let own = Uuid::new_v4();
         let env = resolve_request_env(&auth_context(own, false), &target_headers(None))

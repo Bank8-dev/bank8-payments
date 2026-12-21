@@ -42,6 +42,46 @@ async fn require_admin_reader(
     .await?;
     Ok(a)
 }
+
+/// The tenant an admin read operates on.
+///
+/// Three sources, in order:
+///
+/// 1. The platform tenancy contract's explicit carrier
+///    (`x-sentin8-target-env-id`): a caller on a tenant's behalf names the
+///    tenant there. Resolved through [`crate::handlers::resolve_request_env`],
+///    so crossing still requires an admin scope.
+/// 2. The browser's env, TLS-injected as `X-Sentin8-Env-Id`: a staff console
+///    signs its operator in at the staff auth (so the token carries the staff
+///    env) but manages the environment the browser is on
+///    (`bank8-admin.{env}.{org}` maps to that env). Mirrors the ledger's admin
+///    pages; without it an operator signed into the demo console would read an
+///    empty card book from the staff env instead of the decisions they came to
+///    see.
+/// 3. The token env.
+///
+/// A platform-plane host maps to the SYSTEM env, which names no tenant - so a
+/// SYSTEM env header falls through to the token env rather than reading the
+/// platform environment.
+pub(crate) fn admin_env(
+    a: &crate::auth::AuthContext,
+    headers: &HeaderMap,
+) -> Result<Uuid, (StatusCode, String)> {
+    let explicit = headers
+        .get(crate::handlers::TARGET_ENV_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if explicit.is_some() {
+        return crate::handlers::resolve_request_env(a, headers);
+    }
+    let browser_env = headers
+        .get(sentin8::middleware::context::HEADER_ENV_ID)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .filter(|e| *e != sentin8::config::SYSTEM_ENV_ID);
+    Ok(browser_env.unwrap_or_else(|| a.env_id()))
+}
 /// Admin overview counters (typed body).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AdminOverviewStats {
@@ -124,8 +164,9 @@ pub async fn overview(
     headers: HeaderMap,
 ) -> Result<Json<AdminOverviewStats>, (StatusCode, String)> {
     let a = require_admin_reader(&state, &headers).await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let env_id = admin_env(&a, &headers)?;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, env_id).await;
     let instructions_total: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM instructions")
         .fetch_one(&mut *conn)
         .await
@@ -134,6 +175,7 @@ pub async fn overview(
         .fetch_one(&mut *conn)
         .await
         .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
     Ok(Json(AdminOverviewStats {
         instructions_total,
         payments_total,
@@ -156,8 +198,9 @@ pub async fn list_instructions_admin(
     headers: HeaderMap,
 ) -> Result<Json<AdminDataRows>, (StatusCode, String)> {
     let a = require_admin_reader(&state, &headers).await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let env_id = admin_env(&a, &headers)?;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, env_id).await;
     let rows = sqlx::query(
         r#"SELECT id, state, correlation_id, created_at
              FROM instructions ORDER BY created_at DESC LIMIT 50"#,
@@ -165,6 +208,7 @@ pub async fn list_instructions_admin(
     .fetch_all(&mut *conn)
     .await
     .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
     let items: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
@@ -195,8 +239,9 @@ pub async fn list_payments_admin(
     headers: HeaderMap,
 ) -> Result<Json<AdminDataRows>, (StatusCode, String)> {
     let a = require_admin_reader(&state, &headers).await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let env_id = admin_env(&a, &headers)?;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, env_id).await;
     let rows = sqlx::query(
         r#"SELECT id, payment_type, amount, currency, status, created_at
              FROM payments ORDER BY created_at DESC LIMIT 50"#,
@@ -204,6 +249,7 @@ pub async fn list_payments_admin(
     .fetch_all(&mut *conn)
     .await
     .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
     let items: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
@@ -269,8 +315,9 @@ pub async fn list_card_book_admin(
     headers: HeaderMap,
 ) -> Result<Json<Vec<AdminCardBookRow>>, (StatusCode, String)> {
     let a = require_admin_reader(&state, &headers).await?;
-    let mut conn = state.pool.acquire().await.map_err(err_db)?;
-    set_tenant_context(&mut conn, a.env_id()).await;
+    let env_id = admin_env(&a, &headers)?;
+    let mut conn = state.pool.begin().await.map_err(err_db)?;
+    set_tenant_context(&mut conn, env_id).await;
     let rows = sqlx::query(
         r#"SELECT id, external_ref, card_id, outcome, response_code, decline_reason,
                   amount, approved_amount, denomination, decision_id, certificate_id,
@@ -280,10 +327,11 @@ pub async fn list_card_book_admin(
             WHERE env_id = $1
             ORDER BY created_at DESC LIMIT 200"#,
     )
-    .bind(a.env_id())
+    .bind(env_id)
     .fetch_all(&mut *conn)
     .await
     .map_err(err_db)?;
+    conn.commit().await.map_err(err_db)?;
     let items: Vec<AdminCardBookRow> = rows
         .iter()
         .map(|r| AdminCardBookRow {
@@ -330,10 +378,12 @@ macro_rules! admin_list_ann {
             headers: HeaderMap,
         ) -> Result<Json<AdminDataRows>, (StatusCode, String)> {
             let a = require_admin_reader(&state, &headers).await?;
-            let mut conn = state.pool.acquire().await.map_err(err_db)?;
-            set_tenant_context(&mut conn, a.env_id()).await;
+            let env_id = admin_env(&a, &headers)?;
+            let mut conn = state.pool.begin().await.map_err(err_db)?;
+            set_tenant_context(&mut conn, env_id).await;
             let sql = format!("SELECT {} FROM {} ORDER BY created_at DESC LIMIT 50", $cols, $table);
             let rows = sqlx::query(&sql).fetch_all(&mut *conn).await.map_err(err_db)?;
+            conn.commit().await.map_err(err_db)?;
             let items: Vec<serde_json::Value> = rows.iter().map(|r| {
                 let mut obj = serde_json::Map::new();
                 for col in $cols.split(", ") {

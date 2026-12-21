@@ -749,6 +749,17 @@ it (or its capture state when none did). It is served as the `card-book` SDUI
 page (`GET /v1/admin/ui/card-book`) so the operator console renders it like
 every other admin page, gated on `bank8:payments:payments:read`.
 
+**The admin data plane reads the environment the operator is on.** The
+`/v1/admin/{resource}` reads resolve their tenant through one helper: the
+explicit `x-sentin8-target-env-id` carrier first (through `resolve_request_env`,
+so crossing still needs an admin scope), then the TLS-injected
+`X-Sentin8-Env-Id`, then the token env. A staff console signs its operator in
+at the staff auth, so the token carries the staff env; the browser is on the
+customer env, and the injected env header is the env whose rows the console
+manages. Every read runs inside a transaction: `set_tenant_context` is
+transaction-local, so a read on an autocommit connection sees no rows under
+FORCE RLS.
+
 **Event families** (family `payments`, DBX producer path): the
 `ResourceType` catalogue drives `bank8:payments:{resource}:{operation}`
 events for all 25 resource types - `instruction`, `payment`,
@@ -789,7 +800,10 @@ sequenceDiagram
   `resolve_request_env` (the caller's own env when absent, a
   certificate-authenticated workload or an admin scope may cross, a
   malformed target is 400). The tenant is DATA on the request, never
-  derived from a hostname.
+  derived from a hostname. The admin data plane follows the ledger's rule:
+the TLS-injected `X-Sentin8-Env-Id` names the environment a staff console
+manages (unless the host maps to the SYSTEM env), so a staff-auth token reads
+the browser's env rather than the staff env.
 - **Idempotency**: instruction `(env_id, idempotency_key)` unique
   (duplicates return the original); outbox row id = produce key;
   state-machine guards make re-drive effectively-once.
