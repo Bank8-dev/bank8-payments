@@ -851,13 +851,24 @@ flowchart TD
   them, and a card that belongs to someone else answers NOT FOUND, never
   FORBIDDEN. The reveal is a POST with a journal row committed in the same
   transaction as the read it describes, and the row holds the masked
-  number only. The response is never cached.
+  number only. The response is never cached. The journal's `details` column
+  is `jsonb`: the row binds the JSON value, never its string form (a string
+  binding fails the insert with a column type mismatch and the reveal
+  answers 500).
 - **A customer's card list is their own.** `cards` row security scopes by
   environment, so `GET /v1/cards` binds the list to the caller's own
   cardholders for a holder caller: a customer never receives another
   customer's cards, masked or not. Staff and M2M callers, who work the
   environment, see it whole. The service-layer filter mirrors the reveal's
-  rule, so the same owner test governs every card read.
+  rule, so the same owner test governs every card read. The handler stamps
+  the EXTENDED tenant context (carrying the auth user id): the holder's
+  subquery on `cardholders` is itself holder-scoped, and the plain setter
+  left that id NULL, so a customer with cards was shown an empty list.
+- **A card's form factor is a column of its own.** `POST /v1/cards` derives
+  `form_factor` (`physical` when `card_type` is `physical`, `digital`
+  otherwise) rather than leaving it to the DB default; without it a physical
+  card was stored as `digital`, so the cards page labelled it a digital card
+  and its digital twin was refused as not-a-physical-card.
 - **The card key is a secret reference, never a stored value.** The
   service holds the NAME of its card key and resolves the value from the
   platform secret store at the moment of use, authenticated by its own

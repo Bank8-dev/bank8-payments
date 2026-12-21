@@ -1786,14 +1786,11 @@ pub async fn reveal_card_details(
     .bind(&actor.subject)
     .bind(&actor.subject_type)
     .bind(correlation_id)
-    .bind(
-        serde_json::json!({
-            "card_id": card_id,
-            "pan_masked": masked_pan(&pan),
-            "revealed": ["pan", "cvv"],
-        })
-        .to_string(),
-    )
+    .bind(serde_json::json!({
+        "card_id": card_id,
+        "pan_masked": masked_pan(&pan),
+        "revealed": ["pan", "cvv"],
+    }))
     .execute(&mut *conn)
     .await
     .map_err(|e| RevealError::Db(e.to_string()))?;

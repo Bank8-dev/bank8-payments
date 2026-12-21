@@ -4798,9 +4798,18 @@ pub async fn create_card(
     // names one, else the caller's own env.
     let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
+    set_tenant_context_ext_for(&mut *conn, env_id, &a).await;
 
     let card_type = req.card_type.as_deref().unwrap_or("virtual");
+    // The physical/digital form is a column of its own: `card_type` names the
+    // rail's card type and a physical card created without a form_factor used
+    // to inherit the DB default `digital`, which made the cards page label it
+    // a digital card and refused its digital twin (`NotPhysical`).
+    let form_factor = if card_type == "physical" {
+        "physical"
+    } else {
+        "digital"
+    };
     let pan_last_digits: Option<String> = req.pan.as_ref().map(|p| {
         p.chars()
             .rev()
@@ -4836,8 +4845,8 @@ pub async fn create_card(
         r#"INSERT INTO cards
                (env_id, cardholder_id, card_product_id,
                 pan_last_digits, status, expiry_date, card_type, encrypted_pan,
-                account_id)
-           VALUES ($1, $2, $3, $4, 'pending_creation', $5, $6, $7, $8)
+                account_id, form_factor)
+           VALUES ($1, $2, $3, $4, 'pending_creation', $5, $6, $7, $8, $9)
            RETURNING {CARD_COLUMN_LIST}"#
     );
     let row = sqlx::query(&sql)
@@ -4849,6 +4858,7 @@ pub async fn create_card(
         .bind(card_type)
         .bind(encrypted_pan.as_deref())
         .bind(req.account_id)
+        .bind(form_factor)
         .fetch_one(&mut *conn)
         .await
         .map_err(err_db)?;
@@ -4901,7 +4911,11 @@ pub async fn list_cards(
     // names one, else the caller's own env.
     let env_id = resolve_request_env(&a, &headers)?;
     let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, env_id).await;
+    // The extended context: the holder's own card list filters through a
+    // subquery on `cardholders`, whose RLS policy matches the auth user id.
+    // The plain setter leaves that id NULL, so the subquery returns nothing
+    // and a customer with cards was shown "no cards yet".
+    set_tenant_context_ext_for(&mut conn, env_id, &a).await;
     // A holder sees only their OWN cards. The `cards` policy scopes by
     // environment, not by cardholder, so the service binds the list to the
     // caller's customer here - the same rule as `list_cardholders`. A
@@ -5109,7 +5123,7 @@ async fn record_card_issued(
     .bind(card_id.to_string())
     .bind(subject)
     .bind(subject_type)
-    .bind(serde_json::json!({ "card_id": card_id, "form_factor": form.as_str() }).to_string())
+    .bind(serde_json::json!({ "card_id": card_id, "form_factor": form.as_str() }))
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
