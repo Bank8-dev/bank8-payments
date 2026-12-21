@@ -62,12 +62,19 @@ async fn ask_decision(
     req: &AuthorisationRequest,
     budget: Duration,
 ) -> Option<Result<Decision, String>> {
+    // The credit engine answers approve / partial / decline. The card rail
+    // asks WITHOUT partial approval: a card purchase is approved in full or
+    // declined - a partial approval would spend a whole available line on one
+    // purchase and leave a customer holding a reservation they never asked
+    // for. An amount over the available limit declines with insufficient
+    // funds (51). A caller that wants a partial approval asks lending
+    // directly with `allow_partial: true`.
     let body = serde_json::json!({
         "line_id": req.line_id,
         "external_ref": req.external_ref,
         "amount": req.amount,
         "merchant": req.merchant,
-        "allow_partial": true,
+        "allow_partial": false,
     });
     let url = format!(
         "{}/v1/authorisations",
@@ -129,7 +136,9 @@ async fn parse_hold(resp: reqwest::Response) -> Result<Result<Uuid, HoldError>, 
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if status == StatusCode::UNPROCESSABLE_ENTITY {
-        let unavailable = text.contains("availability") || text.contains("exceeds");
+        // The ledger's availability refusal names "available" (balance plus
+        // facility less active holds); every other 422 is a different refusal.
+        let unavailable = text.contains("available") || text.contains("exceeds");
         return Ok(Err(if unavailable {
             HoldError::InsufficientFunds
         } else {
@@ -1488,14 +1497,15 @@ async fn recorded_capture(
     }))
 }
 
-/// Ask the ledger to release a hold. A 409 is the retry case - the hold was
-/// released on a pass that ended before the record moved on - so it counts
-/// as released, not as a failure.
+/// Ask the ledger to release a hold, recording why. A 409 is the retry case -
+/// the hold was released on a pass that ended before the record moved on - so
+/// it counts as released, not as a failure.
 async fn release_hold(
     http: &reqwest::Client,
     state: &AppState,
     env_id: Uuid,
     hold_id: Uuid,
+    reason: &str,
 ) -> Result<(), HoldError> {
     let url = format!(
         "{}/v1/holds/{}",
@@ -1504,7 +1514,7 @@ async fn release_hold(
     );
     let request = http
         .delete(&url)
-        .json(&serde_json::json!({ "release_reason": "card_capture" }));
+        .json(&serde_json::json!({ "release_reason": reason }));
     let request = crate::handlers::with_tenant(request, env_id);
     let resp = request
         .send()
@@ -1715,7 +1725,7 @@ pub async fn capture(
         switch::CapturePlan::KeepHold => Ok(capturable.hold_id),
         switch::CapturePlan::ReleaseAndRehold { .. } => {
             async {
-                release_hold(&http, &state, env_id, capturable.hold_id).await?;
+                release_hold(&http, &state, env_id, capturable.hold_id, "card_capture").await?;
                 place_capture_hold(
                     &http,
                     &state,
@@ -1832,6 +1842,33 @@ pub async fn capture(
         .await
         .map_err(err_db)?;
         tx.commit().await.map_err(err_db)?;
+    }
+
+    // The draw posted: the sale is now a settled posting against the line's
+    // balance, so the hold that reserved it has nothing left to reserve. A
+    // hold released here is final history; releasing one already gone is the
+    // retry case and not an error. A draw still owed keeps the hold: the
+    // reservation must stand until the money has actually moved.
+    if matches!(draw, DrawState::Posted(_)) {
+        let released = release_hold(&http, &state, env_id, settled, "draw_posted")
+            .await
+            .is_ok();
+        if released {
+            let mut tx = state.pool.begin().await.map_err(err_db)?;
+            set_tenant_context_ext_for(&mut tx, env_id, &a).await;
+            sqlx::query(
+                r#"UPDATE card_authorisations
+                      SET hold_released_at = now(), updated_at = now()
+                    WHERE id = $1 AND env_id = $2 AND hold_id = $3"#,
+            )
+            .bind(capturable.id)
+            .bind(env_id)
+            .bind(settled)
+            .execute(&mut *tx)
+            .await
+            .map_err(err_db)?;
+            tx.commit().await.map_err(err_db)?;
+        }
     }
 
     // BRD-13: tell the customer, in plain words, what was taken and for how
@@ -1992,7 +2029,9 @@ async fn expire_unpresented(
     for row in &due {
         let hold_id: Option<Uuid> = row.get("hold_id");
         let released = match hold_id {
-            Some(hold_id) => release_hold(&http, state, env_id, hold_id).await.is_ok(),
+            Some(hold_id) => release_hold(&http, state, env_id, hold_id, "authorisation_expired")
+                .await
+                .is_ok(),
             // No hold to release: the reservation is already gone.
             None => true,
         };
@@ -2136,7 +2175,7 @@ async fn reconcile_unsynced(
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut tx, env_id).await;
     let owed = sqlx::query(
-        r#"SELECT id, decision_id, captured_amount, settlement_account_id, capture_ref
+        r#"SELECT id, decision_id, hold_id, captured_amount, settlement_account_id, capture_ref
              FROM card_authorisations
             WHERE env_id = $1
               AND draw_state = 'owed'
@@ -2172,6 +2211,16 @@ async fn reconcile_unsynced(
             DrawState::Owed | DrawState::Unconfirmed => ("owed", None),
         };
         if draw_state == "posted" {
+            // The draw posted: the sale is a settled posting against the
+            // line's balance, so the hold that reserved it is released. A
+            // 409 is the retry case and counts as released.
+            let hold_id: Option<Uuid> = row.get("hold_id");
+            let hold_released = match hold_id {
+                Some(hold_id) => release_hold(&http, state, env_id, hold_id, "draw_posted")
+                    .await
+                    .is_ok(),
+                None => true,
+            };
             let mut tx = state.pool.begin().await.map_err(err_db)?;
             set_tenant_context(&mut tx, env_id).await;
             sqlx::query(
@@ -2185,6 +2234,18 @@ async fn reconcile_unsynced(
             .execute(&mut *tx)
             .await
             .map_err(err_db)?;
+            if hold_released {
+                sqlx::query(
+                    "UPDATE card_authorisations \
+                        SET hold_released_at = now(), updated_at = now() \
+                      WHERE id = $1 AND env_id = $2",
+                )
+                .bind(id)
+                .bind(env_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(err_db)?;
+            }
             tx.commit().await.map_err(err_db)?;
             result.draws_posted += 1;
         } else {

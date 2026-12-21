@@ -139,7 +139,10 @@ pub fn build_instruction(
         credit_account: destination,
         amount: amount.to_string(),
         denomination: denomination.to_string(),
-        value_timestamp: Some(chrono::Utc::now()),
+        // The ledger owns the bank's clock: it stamps the value instant from
+        // its business date, so a payment is never refused as backdated on a
+        // day the bank's business date has already advanced past.
+        value_timestamp: None,
         description: description.map(str::to_string),
     }
 }

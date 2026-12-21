@@ -217,6 +217,29 @@ fn a_decision_without_a_hold_is_never_an_approval() {
     );
 }
 
+#[test]
+fn the_card_rail_asks_without_partial_approval() {
+    // A card purchase is approved in full or declined: the switch asks
+    // lending with partial approval switched off, so an amount above the
+    // available limit declines with insufficient funds (51) and reserves
+    // nothing. A partial approval would spend a whole line on one purchase.
+    let text = handler_src();
+    let start = text.find("async fn ask_decision(").expect("ask_decision");
+    let rest = &text[start..];
+    let end = rest
+        .find("async fn parse_decision(")
+        .expect("parse_decision");
+    let body = &rest[..end];
+    assert!(
+        body.contains("\"allow_partial\": false"),
+        "the card rail asks without partial approval"
+    );
+    assert!(
+        !body.contains("\"allow_partial\": true"),
+        "the card rail never asks for a partial approval"
+    );
+}
+
 // ── The database half ──────────────────────────────────────────────────────
 
 fn unique_suffix() -> String {

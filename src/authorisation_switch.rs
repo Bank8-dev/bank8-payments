@@ -389,8 +389,12 @@ pub fn interpret_decision(decision: &Decision) -> CreditVerdict {
             decision: decision.clone(),
         },
         "decline" => match decision.decline_reason.as_deref() {
-            // Lending names the limit when the limit is the reason.
-            Some("insufficient_availability") | Some("insufficient_funds") => {
+            // Lending names the limit when the limit is the reason: the
+            // stable token first, the legacy spellings after it.
+            Some(reason)
+                if reason.contains("insufficient_availability")
+                    || reason.contains("insufficient_funds") =>
+            {
                 CreditVerdict::Declined(DeclineReason::InsufficientFunds)
             }
             _ => CreditVerdict::Declined(DeclineReason::DeclinedByCreditEngine),
@@ -707,6 +711,14 @@ mod tests {
         d.outcome = "decline".into();
         d.approved_amount = Decimal::ZERO;
         d.decline_reason = Some("insufficient_availability".into());
+        assert_eq!(
+            interpret_decision(&d),
+            CreditVerdict::Declined(DeclineReason::InsufficientFunds)
+        );
+        // The engine's token carries the sentence after it; the switch
+        // still maps it to insufficient funds.
+        d.decline_reason =
+            Some("insufficient_availability: amount 999999 exceeds available 1958".into());
         assert_eq!(
             interpret_decision(&d),
             CreditVerdict::Declined(DeclineReason::InsufficientFunds)

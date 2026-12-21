@@ -266,7 +266,7 @@ fn the_card_schema_carries_the_account_binding() {
     )
     .expect("handlers.rs");
     assert!(
-        handlers.contains("encrypted_pan,\n                account_id)"),
+        handlers.contains("encrypted_pan,\n                account_id, form_factor)"),
         "the card insert writes the binding"
     );
 }

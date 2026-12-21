@@ -195,6 +195,13 @@ Rules the switch enforces (each is a test):
    is asked and never places a hold.
 7. **A declined decision places no hold.** Lending's decline ends the
    path: the row records the decline and the ledger is never called.
+8. **The card rail does not partially approve.** The switch asks lending
+   with partial approval switched off: a purchase is approved in full or
+   declined. An amount above the available limit declines with
+   insufficient funds (`51`) and reserves nothing, so one purchase can
+   never spend a customer's whole line as a reservation they did not ask
+   for. Partial approval stays a decision the engine offers to a caller
+   that requests it.
 
 The decision itself is never made here. The switch reads the card's
 state, asks the credit engine for the decision under its own workload
@@ -257,6 +264,14 @@ Rules capture enforces (each is a test):
    approved authorization older than the presentment window with no
    capture has its hold released and becomes `expired`, so the limit
    stops being consumed by a reservation that will never settle.
+6. **A posted draw releases its hold.** The reservation reserves credit;
+   once the credit engine reports the draw posted, the sale is a settled
+   posting against the line's balance and the hold has nothing left to
+   reserve. The capture (and the reconciliation sweep that completes an
+   owed draw) releases it and records `hold_released_at`. A draw still
+   owed keeps the hold: the reservation stands until the money has moved.
+   A hold the ledger refuses as insufficient availability declines with
+   `insufficient_funds` (51), never as an unplaced reservation.
 
 The capture records the settled amount and when it settled. The DRAW -
 the money movement through lending - is the credit engine's step
