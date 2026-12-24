@@ -40,6 +40,15 @@ const PG_ROLES: &[PgRole] = &[PgRole {
 /// (policy_bus_client, full colon identity).
 /// - `payments-policy` - Shield stat emitter (stat_emit short form).
 const M2M_GRANTS: &[M2mGrant] = &[
+    // The card scheme simulator (the token service provider, the ISO 8583
+    // network, the scheme) is an outside party: an environment that adopted
+    // it (`BANK8_PAYMENTS_SIMUL8_CARDS_URL`) reaches it over TLS with this
+    // workload's certificate.
+    M2mGrant {
+        workload: "bank8-payments-simul8",
+        scopes: &["simul8:cards:simulator:write"],
+    },
+
     M2mGrant {
         workload: "bank8:payments",
         scopes: &[

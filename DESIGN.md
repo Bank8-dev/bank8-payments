@@ -373,152 +373,35 @@ Rules:
    `authorisation_expiry_check` runs the expiry sweep and then the
    reconciliation sweep; both are idempotent.
 
-**The debit rail simulator** (`debit_rail_simulator`). The same scheme
-rail the credit card uses, played by a pure script over the ISO 8583
-codec (`iso8583_wire`). A debit purchase is a `0100` carrying the debit
-processing code (`002000`) in element 3, distinct from the credit
-card's purchase code; the scenes are approve, decline for insufficient
-funds, decline for a frozen card and a slow response. It is marked
-`SIMULATED` and sits under the exposure guard like the ISO 8583
-simulator.
+**The card scheme outside parties (Simul8:Cards).** The card network (ISO
+8583), the ISO 20022 `caaa` card flow, the debit rail, the EMV token service
+provider and the receiving scheme are outside parties. Their simulators live
+in the Simul8 extension (`simul8:cards` and `simul8:payments`), never in this
+service. An environment that adopted them points
+`BANK8_PAYMENTS_SIMUL8_CARDS_URL` at the simulator and the service reaches it
+over TLS with the `bank8-payments-simul8` workload certificate; an environment
+that configured none reaches the real party or fails exactly as it does today.
 
-**Device wallet provisioning.** `POST /v1/cards/{id}/wallet-tokens` offers
-a card to a device wallet and records the token against the card (BRD-11).
-The card must be the caller's own and active: a frozen, cancelled, unknown or
-someone else's card is refused (not found for another customer's, as every
-card read is). The token row lands in `payments.card_tokens` with the wallet,
-the device kind and the token reference, the card's `card_token_id` points
-at the token provisioned onto the device, and `token_provisioned` is emitted
-on the same transaction.
-
-The card number is never returned: the device stores the token, and the
-token reference is the surrogate the network resolves to the card at
-authorisation time. A live token service provider's `token_reference`
-wins when the caller supplies one; otherwise the service's own tokenisation
-simulator (`wallet_token_simulator`, SIM-3) derives the reference from the
-card, the requestor and the token's position on the card, so a re-provision
-or a second wallet is a new token with the same payment account reference.
-The token's lifecycle is the simulator's forward-only one (`active`,
-`suspended`, `deleted`), enforced by the card-token update route.
-
-**The ISO 20022 card transaction simulator** (`card_transaction_simulator`,
-SIM-2). The same card flows as the ISO 8583 simulator, carried as ISO 20022
-card transaction messages in XML with a business application header: `caaa.001`
-(acceptor authorisation request), `caaa.002` (the issuer's response),
-`caaa.003` (acceptor completion advice) and `caaa.004` (its response). The
-script is pure and deterministic and is marked `SIMULATED`.
-
-Each document is a valid XML document in the `caaa` card transaction namespace
-with the business application header before the body (message id, message
-definition, creation date, sender and receiver), so a generated message
-carries a valid header and validates structurally. An amount is formatted at
-its currency's ISO 4217 minor unit (two decimals for most codes, zero for JPY,
-three for KWD), and a currency code outside the ISO 4217 list the simulator
-carries is refused rather than formatted at a guessed scale.
-
-The scenes are the ISO 8583 simulator's own: approve and partial approval
-(`000`), decline for insufficient availability (`051`), decline for a frozen
-card (`062`), decline for a lost card (`041`) and a slow response (`091`),
-each answering with the external card transaction response code.
-
-`POST /v1/sandbox/cards/iso20022/simulate` builds the request and response
-documents, validates both with the simulator's own structural check and
-records what it scripted. It answers only where the sandbox feature gate is on
-and behind `bank8:payments:sandbox:write`; the module sits under the exposure
-guard.
-
-**The outbound scheme simulator** (`scheme_simulator`, SIM-6). The simulator
-plays the receiving scheme for a transfer the bank sends out: a domestic
-transfer, a cross-border transfer and a real-time payment. It is pure and
-deterministic and answers in the ISO 20022 messages the service already
-implements - `pain.001` is the outgoing initiation, `pacs.008` what the
-scheme receives and relays, `pacs.002` the payment status report carrying the
-ISO 20022 transaction status (`ACSC`, `ACSP`, `PDNG`, `RJCT`), and `pacs.004`
-the return when the scheme sends the money back.
-
-Each document is the shape the service's own validators read (`Document.
-FIToFIPmtStsRpt` with `GrpHdr.MsgId` and `TxInf`; `Document.CdtTrfTxInf` with
-the UETR; `Document.PmtRtr` with its reason code), so a simulated
-acknowledgement validates against the same rules a live scheme's would, and a
-rejection may be accompanied by the return of the money.
-
-`POST /v1/sandbox/schemes/simulate` builds the acknowledgement (and the return
-when a rejected answer names a reason), validates it with the service's own
-check and records what it scripted. It answers only where the sandbox feature
-gate is on and behind `bank8:payments:sandbox:write`; the module is marked
-`SIMULATED` and sits under the exposure guard.
-
-**The device wallet token simulator** (`wallet_token_simulator`). The
-simulator plays the two outside parties of EMV payment tokenisation: the
-token requestor (the wallet on the device, asking for a token) and the
-token service provider (the party that issues the token and the payment
-account reference the token resolves to). It is pure and deterministic, and
-it sits under the exposure guard like the ISO 8583 simulator.
-
-The script follows the specification's message flow: a token request names
-the card, the requestor's identifier and the device kind (`phone`, `watch`,
-`tablet`, `wearable`); the issuer decides eligibility (an active card is
-eligible, a frozen, cancelled or unknown card is not); an eligible card is
-issued a token in the `active` state with a token reference and a payment
-account reference (PAR). The token reference is derived from the card, the
-requestor and the token's position on the card, so a re-provision after a
-delete or a second wallet yields a different token. The PAR is derived from
-the card alone: it is the stable id behind the PAN that every token for that
-card shares, as the specification defines it. The token lifecycle is
-`active <-> suspended` and `* -> deleted`, forward-only: a deleted token is
-never reinstated, and a request for the state the token is already in is not
-a transition.
-
-The simulator holds no authority of its own. The sandbox handler owns the
-card gate (the card must exist in the caller's environment and be active),
-records the issued token in `payments.card_tokens` (the same row a real token
-service provider's issuance produces) and answers the refusal for an
-ineligible card rather than inventing a token. The route sits behind the
-sandbox feature gate and `bank8:payments:sandbox:write`.
-
-**The ISO 8583 authorization simulator.** The simulator plays the card
-network: it is the outside party that asks the switch for a decision,
-so the authorization path can be exercised without a real one. It lives
-behind the sandbox feature gate, is marked as simulated, and never
-reaches live traffic.
-
-The service had no ISO 8583 codec before this simulator: `iso8583.rs`
-maps an already-parsed message into ISO 20022 and reads no bytes. The
-simulator therefore brings its own codec (`iso8583_wire`), a pure and
-deterministic encoder and decoder for the 1987 edition in ASCII:
-
-- a 4-character message type indicator (`0100` request, `0110`
-  response, `0120` advice, `0130` its response, `0400` reversal, `0410`
-  its response, `0220` presentment, `0230` its response);
-- a primary bitmap of 8 bytes, carried as 16 hex characters, with one
-  bit per field present among fields 2 to 64; a secondary bitmap is
-  carried only when field 1 is set, and the simulator carries none;
-- fixed-length fields verbatim, and variable-length fields with the
-  standard's own length prefix (two digits for field 2, three for field
-  4). The codec encodes exactly the fields it declares and refuses any
-  other field rather than guessing its width.
-
-Encoding and decoding are inverses: a message decoded and encoded
-again reproduces its bytes exactly, which is the conformance the
-simulator's golden fixtures assert. A malformed message - a short
-bitmap, a length prefix that overruns its field, a truncated fixed
-field - is refused rather than repaired.
-
-A real network names a card by its primary account number. The switch
-names a card by its id, and this service stores the account number only
-encrypted, so the simulator does not turn one into the other. Its
-messages carry the account number as the wire format requires, and its
-sandbox request carries the card id with it, as an issuer's
-account-number directory would supply. A request that names no card
-is refused.
-
-Scripted outcomes, each answering with a response code from the
-published set: approve (`00`), partial approval (`00`, for the approved
-amount), decline for insufficient availability (`51`), decline for a
-frozen card (`62`), decline for a lost card (`41`), and a slow response
-that must time out (`91`). The simulator builds the request, hands it
-to the switch, and decodes the switch's answer into a response message
-- so the round trip exercises the codec against the real path.
+- **Wallet token provisioning** (`POST /v1/cards/{id}/wallet-tokens`, BRD-11).
+  The card must be the caller's own and active: a frozen, cancelled, unknown
+  or someone else's card is refused (not found for another customer's, as
+  every card read is). The token row lands in `payments.card_tokens` with the
+  wallet, the device kind and the token reference, the card's `card_token_id`
+  points at the token provisioned onto the device, and `token_provisioned` is
+  emitted on the same transaction. The card number is never returned.
+  The token reference is the token service provider's: the device supplies the
+  one the provider issued, or the service asks the configured provider
+  (`POST /v1/wallet-token/issue`) when none was supplied. No provider
+  configured and no reference supplied fails closed (503).
+- **The token lifecycle** (`wallet_token`) is the issuer's own record: `active
+  <-> suspended` and `* -> deleted`, forward-only - a deleted token is never
+  reinstated, and a request for the state the token is already in is not a
+  transition, enforced by the card-token update route. The payment account
+  reference (PAR) is derived from the card alone, so every token for one card
+  shares it.
+- **The authorization switch** still owns the decision, the hold and the
+  capture; the ISO 8583 codec and the card-network scene scripts are the
+  extension's, so this service carries no wire codec and no simulator module.
 
 **Transfers to a payee.** `POST /v1/transfers` sends money from the caller's
 own ledger account to a payee, choosing the scheme the transfer rides:

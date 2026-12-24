@@ -3166,7 +3166,7 @@ pub async fn update_card_token(
         .unwrap_or("active")
         .trim()
         .to_ascii_lowercase();
-    if crate::wallet_token_simulator::TokenState::from_str(&requested).is_none() {
+    if crate::wallet_token::TokenState::from_str(&requested).is_none() {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             format!(
@@ -3192,22 +3192,22 @@ pub async fn update_card_token(
         return Err((StatusCode::NOT_FOUND, format!("card token {id} not found")));
     };
     if let (Some(from), Some(to)) = (
-        crate::wallet_token_simulator::TokenState::from_str(&current),
-        crate::wallet_token_simulator::TokenState::from_str(&requested),
+        crate::wallet_token::TokenState::from_str(&current),
+        crate::wallet_token::TokenState::from_str(&requested),
     ) {
         let transition = match to {
-            crate::wallet_token_simulator::TokenState::Suspended => {
-                Some(crate::wallet_token_simulator::TokenTransition::Suspend)
+            crate::wallet_token::TokenState::Suspended => {
+                Some(crate::wallet_token::TokenTransition::Suspend)
             }
-            crate::wallet_token_simulator::TokenState::Active => {
-                Some(crate::wallet_token_simulator::TokenTransition::Resume)
+            crate::wallet_token::TokenState::Active => {
+                Some(crate::wallet_token::TokenTransition::Resume)
             }
-            crate::wallet_token_simulator::TokenState::Deleted => {
-                Some(crate::wallet_token_simulator::TokenTransition::Delete)
+            crate::wallet_token::TokenState::Deleted => {
+                Some(crate::wallet_token::TokenTransition::Delete)
             }
         };
         if let Some(transition) = transition {
-            if from != to && !crate::wallet_token_simulator::transition_is_legal(from, transition) {
+            if from != to && !crate::wallet_token::transition_is_legal(from, transition) {
                 return Err((
                     StatusCode::CONFLICT,
                     format!("illegal token transition: {} -> {}", current, requested),
@@ -3922,564 +3922,9 @@ pub struct SandboxSimulateRequest {
     pub outcome: Option<String>,
 }
 
-async fn record_sandbox(
-    conn: &mut sqlx::PgConnection,
-    env_id: Uuid,
-    simulation_type: &str,
-    input: &JsonValue,
-    result: &JsonValue,
-) -> Result<Uuid, (StatusCode, String)> {
-    let row = sqlx::query(
-        r#"INSERT INTO sandbox_simulations (env_id, simulation_type, input, result)
-           VALUES ($1, $2, $3, $4) RETURNING id"#,
-    )
-    .bind(env_id)
-    .bind(simulation_type)
-    .bind(input)
-    .bind(result)
-    .fetch_one(conn)
-    .await
-    .map_err(err_db)?;
-    Ok(row.get("id"))
-}
-
 // ── The ISO 8583 authorization simulator ───────────────────────────────────
 
-/// One run of the authorization simulator: a scene, played against a card
-/// and the line it spends against.
-///
-/// The card is named by its id, which the switch requires. A network names
-/// a card by its account number, and this service stores the number only
-/// encrypted, so the request carries the id beside the number: the role an
-/// issuer's account-number directory plays.
-#[derive(Debug, Deserialize, Serialize, ToSchema)]
-pub struct Iso8583SimulateRequest {
-    /// The scene to play.
-    pub scene: String,
-    /// The card the authorization is for.
-    pub card_id: Uuid,
-    /// The ledger account the hold reserves against.
-    pub account_id: Uuid,
-    /// The credit line the decision is asked for.
-    pub line_id: Uuid,
-    /// The amount, in the currency's major units.
-    pub amount: rust_decimal::Decimal,
-    /// The currency's ISO 4217 alphabetic code, as the switch takes it.
-    pub currency: String,
-    /// The currency's ISO 4217 numeric code, as the wire carries it.
-    pub currency_code: String,
-    /// The card's account number, as the wire carries it.
-    pub pan: String,
-    /// Expiry, as `YYMM`.
-    pub expiry: String,
-    /// The merchant's identifier, as the acceptor field carries it.
-    pub acceptor_id: String,
-    /// The network's reference for this transaction.
-    pub reference: String,
-    /// The amount to approve for a partial approval, when the scene is one.
-    #[serde(default)]
-    pub partial_amount: Option<rust_decimal::Decimal>,
-}
 
-/// The simulator's answer: the messages that passed both ways, the switch's
-/// verdict, and the scene that was played.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct Iso8583SimulateResponse {
-    pub id: Uuid,
-    pub simulation_type: String,
-    /// Always `true`: the simulator never contacts a real network.
-    pub simulated: bool,
-    pub scene: String,
-    /// The request as the network sent it.
-    pub request: String,
-    /// The response the network received.
-    pub response: String,
-    /// The response code the response carries.
-    pub response_code: String,
-    /// The outcome the switch decided, in its own words.
-    pub outcome: String,
-    /// The network reference, echoed.
-    pub reference: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// `POST /v1/sandbox/cards/iso8583/simulate` - play one authorization scene
-/// against the switch, over the wire format a network uses.
-///
-/// The simulator holds no authority of its own. It forwards the CALLER's
-/// bearer token to the switch, and the switch's own token check and Shield
-/// gate decide whether the authorization is allowed, exactly as if the
-/// caller had sent the request itself. The simulator is reachable only
-/// where the sandbox feature gate is on.
-#[utoipa::path(
-    post,
-    path = "/v1/sandbox/cards/iso8583/simulate",
-    request_body = Iso8583SimulateRequest,
-    responses(
-        (status = 200, description = "The scene's messages and the switch's verdict", body = Iso8583SimulateResponse),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Missing bank8:payments:sandbox:write"),
-        (status = 503, description = "The sandbox feature gate is off"),
-    ),
-    security(("bank8:payments:sandbox:write" = [])),
-    tag = "sandbox",
-)]
-pub async fn sandbox_simulate_iso8583(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<Iso8583SimulateRequest>,
-) -> Result<Json<Iso8583SimulateResponse>, (StatusCode, String)> {
-    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
-    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
-    crate::policy::require(
-        &state.policy,
-        &a,
-        &headers,
-        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
-    )
-    .await?;
-    let env_id = a.env_id();
-
-    // The caller's own credential, forwarded: the simulator adds none.
-    let caller_token = crate::handlers::bearer_token_of(&headers).ok_or((
-        StatusCode::UNAUTHORIZED,
-        "a signed-in caller is required".to_string(),
-    ))?;
-
-    let scene = parse_scene(&req.scene)?;
-    let settled = match scene {
-        crate::iso8583_simulator::Scene::PartialApproval => req.partial_amount.ok_or((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "partial_amount is required for a partial approval".to_string(),
-        ))?,
-        _ => req.amount,
-    };
-    let amount_minor = minor_units(&req.amount)?;
-    // The amount actually being authorized: the partial amount when the
-    // scene is a partial approval, so the wire carries what is asked for.
-    let settled_minor = minor_units(&settled)?;
-
-    let auth = crate::iso8583_simulator::Authorization {
-        pan: req.pan.clone(),
-        amount_minor: settled_minor.clone(),
-        expiry: req.expiry.clone(),
-        local_transaction_time: chrono::Local::now().format("%y%m%d%H%M").to_string(),
-        acceptor_id: req.acceptor_id.clone(),
-        currency_code: req.currency_code.clone(),
-        reference: req.reference.clone(),
-    };
-    let request = crate::iso8583_simulator::build_authorization_request(
-        crate::iso8583_simulator::MessageType::AuthorizationRequest,
-        &auth,
-    )
-    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
-    let request_wire = request.encode();
-
-    // Hand the request to the switch, as the network would: a real request
-    // to the authorization route, on the caller's credential. The slow
-    // scene is not sent at all - a timeout is the network's side of a
-    // switch that does not answer.
-    let verdict = if scene == crate::iso8583_simulator::Scene::SlowResponse {
-        Err("the switch did not answer in time".to_string())
-    } else {
-        send_to_switch(env_id, &caller_token, &req, settled).await
-    };
-
-    // Decode the switch's verdict into the network's response. The scene's
-    // own code applies only when the switch ANSWERED with a decline. A
-    // switch that could not be reached, or refused to read the request, is
-    // `91` whatever the scene intended: reporting an approval because a
-    // scene was meant to approve, when nothing approved it, would be a
-    // false success.
-    let (code, outcome, approved_minor) = match &verdict {
-        Ok(v) if v.outcome == "approved" => (
-            crate::iso8583_simulator::ResponseCode::Approved,
-            v.outcome.clone(),
-            v.approved_amount,
-        ),
-        Ok(v) => (
-            scene.response_code(),
-            v.outcome.clone(),
-            rust_decimal::Decimal::ZERO,
-        ),
-        Err(reason) => (
-            crate::iso8583_simulator::ResponseCode::IssuerInoperative,
-            reason.clone(),
-            rust_decimal::Decimal::ZERO,
-        ),
-    };
-    let mut response_auth = auth.clone();
-    response_auth.amount_minor = match &verdict {
-        Ok(_) => minor_units(&approved_minor)?,
-        Err(_) => amount_minor.clone(),
-    };
-    let response = crate::iso8583_simulator::build_response(
-        crate::iso8583_simulator::MessageType::AuthorizationRequest,
-        &response_auth,
-        code,
-    )
-    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?
-    .encode();
-
-    let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, env_id).await;
-    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
-    let result = serde_json::json!({
-        "scene": req.scene,
-        "request": request_wire,
-        "response": response,
-        "response_code": code.code(),
-        "outcome": outcome,
-    });
-    let id = record_sandbox(&mut conn, env_id, "iso8583_authorization", &input, &result).await?;
-
-    Ok(Json(Iso8583SimulateResponse {
-        id,
-        simulation_type: "iso8583_authorization".into(),
-        simulated: true,
-        scene: req.scene.clone(),
-        request: request_wire,
-        response,
-        response_code: code.code().to_string(),
-        outcome,
-        reference: req.reference.clone(),
-        created_at: chrono::Utc::now(),
-    }))
-}
-
-/// The scene a request names, by the simulator's own words.
-fn parse_scene(s: &str) -> Result<crate::iso8583_simulator::Scene, (StatusCode, String)> {
-    use crate::iso8583_simulator::Scene;
-    let scene = match s.trim() {
-        "approve" => Scene::Approve,
-        "partial_approval" => Scene::PartialApproval,
-        "decline_insufficient_availability" => Scene::DeclineInsufficientAvailability,
-        "decline_frozen_card" => Scene::DeclineFrozenCard,
-        "decline_lost_card" => Scene::DeclineLostCard,
-        "slow_response" => Scene::SlowResponse,
-        other => {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("unknown scene '{other}'"),
-            ))
-        }
-    };
-    Ok(scene)
-}
-
-/// An amount in a currency's minor units, as the wire's fixed numeric
-/// field carries it: two decimal places, zero-padded.
-fn minor_units(amount: &rust_decimal::Decimal) -> Result<String, (StatusCode, String)> {
-    use rust_decimal::prelude::ToPrimitive;
-    let cents = amount
-        .checked_mul(rust_decimal::Decimal::from(100))
-        .and_then(|v| v.round().to_i64())
-        .ok_or((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "amount is out of range".to_string(),
-        ))?;
-    if cents <= 0 {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "amount must be positive".to_string(),
-        ));
-    }
-    Ok(format!("{cents:012}"))
-}
-
-/// What the switch answered, reduced to what the network needs to know.
-struct SwitchVerdict {
-    outcome: String,
-    approved_amount: rust_decimal::Decimal,
-}
-
-/// Send one authorization to the switch, on the caller's credential.
-async fn send_to_switch(
-    env_id: Uuid,
-    caller_token: &str,
-    req: &Iso8583SimulateRequest,
-    amount: rust_decimal::Decimal,
-) -> Result<SwitchVerdict, String> {
-    let origin = switch_origin();
-    let url = format!("{origin}/v1/authorisations");
-    let body = serde_json::json!({
-        "external_ref": req.reference,
-        "card_id": req.card_id,
-        "account_id": req.account_id,
-        "line_id": req.line_id,
-        "amount": amount,
-        "denomination": req.currency,
-        "merchant": req.acceptor_id,
-    });
-    // The platform's client: it attaches the correlation id, and carries no
-    // workload certificate, so the request authenticates ONLY as the
-    // caller whose token it forwards. The simulator adds no identity.
-    let request = sentin8::middleware::http_client::Sentin8HttpClient::new()
-        .post(&url)
-        .bearer_auth(caller_token)
-        .timeout(crate::authorisation_switch::AUTH_DEADLINE)
-        .json(&body);
-    // Pin the tenant explicitly. The platform client reads it from the
-    // active span when one carries it; the switch must not depend on that
-    // for a money-adjacent call, so the caller's own environment is named.
-    let request = sentin8::middleware::attach_context_to(
-        request,
-        None,
-        Some(&sentin8::middleware::TenantMarker {
-            env_id: Some(env_id.to_string()),
-            ..Default::default()
-        }),
-    );
-    let resp = request
-        .send()
-        .await
-        .map_err(|e| format!("the switch could not be reached: {e}"))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("the switch's answer could not be read: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("the switch refused the request: {status} {text}"));
-    }
-    let v: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("the switch's answer is unreadable: {e}"))?;
-    let outcome = v
-        .get("outcome")
-        .and_then(|o| o.as_str())
-        .unwrap_or("declined")
-        .to_string();
-    let approved = v
-        .get("approved_amount")
-        .and_then(|o| {
-            o.as_str().and_then(|s| s.parse().ok()).or_else(|| {
-                o.as_f64()
-                    .and_then(|f| rust_decimal::Decimal::from_f64_retain(f))
-            })
-        })
-        .unwrap_or(rust_decimal::Decimal::ZERO);
-    Ok(SwitchVerdict {
-        outcome: outcome.clone(),
-        approved_amount: approved,
-    })
-}
-
-/// The switch's own origin, derived from the deployment domain as every
-/// peer address is, never hardcoded.
-fn switch_origin() -> String {
-    format!(
-        "https://{}",
-        sentin8::config::Sentin8Config::from_env().platform_domain("bank8:payments")
-    )
-}
-
-fn sandbox_card_result(req: &SandboxSimulateRequest) -> JsonValue {
-    serde_json::json!({
-        "simulation": "card_transaction",
-        "outcome": req.outcome.clone().unwrap_or_else(|| "approved".into()),
-        "auth_code": format!("{:06}", rand_u32() % 1_000_000),
-        "iso8583_response_code": req.outcome.as_deref().map(|o| if o == "declined" { "05" } else { "00" }),
-        "note": "Sandbox simulation only - no scheme/issuer side effects.",
-    })
-}
-
-fn rand_u32() -> u32 {
-    // Cheap deterministic-ish entropy from the OS clock + address space;
-    // sandbox only - not used for security decisions.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    (nanos as u32).wrapping_mul(2654435761) ^ (nanos >> 12) as u32
-}
-
-/// `POST /v1/sandbox/cards:simulate` - simulate a card transaction.
-#[utoipa::path(
-    post,
-    path = "/v1/sandbox/cards/simulate",
-    request_body = SandboxSimulateRequest,
-    responses(
-        (status = 200, description = "Simulated card result", body = SandboxSimulationResponse),
-        (status = 403, description = "Sandbox feature disabled"),
-    ),
-    security(("bank8:payments:sandbox:write" = [])),
-    tag = "payments",
-)]
-pub async fn sandbox_simulate_card_txn(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<SandboxSimulateRequest>,
-) -> Result<Json<SandboxSimulationResponse>, (StatusCode, String)> {
-    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
-    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
-    crate::policy::require(
-        &state.policy,
-        &a,
-        &headers,
-        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
-    )
-    .await?;
-    let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
-    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
-    let result = sandbox_card_result(&req);
-    let id = record_sandbox(&mut conn, a.env_id(), "card_transaction", &input, &result).await?;
-    Ok(Json(SandboxSimulationResponse {
-        id,
-        simulation_type: "card_transaction".into(),
-        input,
-        result,
-        created_at: chrono::Utc::now(),
-    }))
-}
-
-fn sandbox_credit_transfer_result(req: &SandboxSimulateRequest) -> JsonValue {
-    serde_json::json!({
-        "simulation": "credit_transfer",
-        "outcome": req.outcome.clone().unwrap_or_else(|| "completed".into()),
-        "scheme": "SEPA_CT",
-        "note": "Sandbox simulation only - no clearing-system side effects.",
-    })
-}
-
-/// `POST /v1/sandbox/credit-transfers:simulate` - simulate an SEPA credit
-/// transfer.
-#[utoipa::path(
-    post,
-    path = "/v1/sandbox/credit-transfers/simulate",
-    request_body = SandboxSimulateRequest,
-    responses(
-        (status = 200, description = "Simulated credit transfer", body = SandboxSimulationResponse),
-        (status = 403, description = "Sandbox feature disabled"),
-    ),
-    security(("bank8:payments:sandbox:write" = [])),
-    tag = "payments",
-)]
-pub async fn sandbox_simulate_credit_transfer(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<SandboxSimulateRequest>,
-) -> Result<Json<SandboxSimulationResponse>, (StatusCode, String)> {
-    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
-    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
-    crate::policy::require(
-        &state.policy,
-        &a,
-        &headers,
-        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
-    )
-    .await?;
-    let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
-    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
-    let result = sandbox_credit_transfer_result(&req);
-    let id = record_sandbox(&mut conn, a.env_id(), "credit_transfer", &input, &result).await?;
-    Ok(Json(SandboxSimulationResponse {
-        id,
-        simulation_type: "credit_transfer".into(),
-        input,
-        result,
-        created_at: chrono::Utc::now(),
-    }))
-}
-
-fn sandbox_swift_result(req: &SandboxSimulateRequest) -> JsonValue {
-    serde_json::json!({
-        "simulation": "swift_agi",
-        "outcome": req.outcome.clone().unwrap_or_else(|| "acknowledged".into()),
-        "mt": "pacs.008",
-        "note": "Sandbox simulation only - no SWIFT network side effects.",
-    })
-}
-
-/// `POST /v1/sandbox/swift-agi:simulate` - simulate a SWIFT AGI payment
-#[utoipa::path(
-    post,
-    path = "/v1/sandbox/swift-agi/simulate",
-    request_body = SandboxSimulateRequest,
-    responses(
-        (status = 200, description = "Simulated SWIFT AGI payment", body = SandboxSimulationResponse),
-        (status = 403, description = "Sandbox feature disabled"),
-    ),
-    security(("bank8:payments:sandbox:write" = [])),
-    tag = "payments",
-)]
-pub async fn sandbox_simulate_swift_agi(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<SandboxSimulateRequest>,
-) -> Result<Json<SandboxSimulationResponse>, (StatusCode, String)> {
-    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
-    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
-    crate::policy::require(
-        &state.policy,
-        &a,
-        &headers,
-        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
-    )
-    .await?;
-    let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
-    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
-    let result = sandbox_swift_result(&req);
-    let id = record_sandbox(&mut conn, a.env_id(), "swift_agi", &input, &result).await?;
-    Ok(Json(SandboxSimulationResponse {
-        id,
-        simulation_type: "swift_agi".into(),
-        input,
-        result,
-        created_at: chrono::Utc::now(),
-    }))
-}
-
-fn sandbox_fedwire_result(req: &SandboxSimulateRequest) -> JsonValue {
-    serde_json::json!({
-        "simulation": "fedwire",
-        "outcome": req.outcome.clone().unwrap_or_else(|| "completed".into()),
-        "fedwire_tag": "DRWTRN",
-        "note": "Sandbox simulation only - no Fedwire side effects.",
-    })
-}
-
-/// `POST /v1/sandbox/fedwire:simulate` - simulate a FedWire payment.
-#[utoipa::path(
-    post,
-    path = "/v1/sandbox/fedwire/simulate",
-    request_body = SandboxSimulateRequest,
-    responses(
-        (status = 200, description = "Simulated FedWire payment", body = SandboxSimulationResponse),
-        (status = 403, description = "Sandbox feature disabled"),
-    ),
-    security(("bank8:payments:sandbox:write" = [])),
-    tag = "payments",
-)]
-pub async fn sandbox_simulate_fedwire(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<SandboxSimulateRequest>,
-) -> Result<Json<SandboxSimulationResponse>, (StatusCode, String)> {
-    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
-    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
-    crate::policy::require(
-        &state.policy,
-        &a,
-        &headers,
-        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
-    )
-    .await?;
-    let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, a.env_id()).await;
-    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
-    let result = sandbox_fedwire_result(&req);
-    let id = record_sandbox(&mut conn, a.env_id(), "fedwire", &input, &result).await?;
-    Ok(Json(SandboxSimulationResponse {
-        id,
-        simulation_type: "fedwire".into(),
-        input,
-        result,
-        created_at: chrono::Utc::now(),
-    }))
-}
 
 /// `POST /v1/sandbox/instructions/{id}:resume` - fast-forward a stuck
 /// instruction through its state machine.
@@ -6703,66 +6148,7 @@ mod pay_api_tests {
         );
     }
 
-    /// Sandbox simulator envelopes: deterministic structure, outcome passthrough,
-    /// and the "sandbox only" note on every family.
-    #[test]
-    fn sandbox_results_shape() {
-        let req = SandboxSimulateRequest {
-            card_id: Some(Uuid::new_v4()),
-            instruction_id: None,
-            amount: Some(rust_decimal::Decimal::new(2500, 2)),
-            currency: Some("CAD".into()),
-            outcome: Some("declined".into()),
-        };
-        let card = sandbox_card_result(&req);
-        assert_eq!(card["simulation"], "card_transaction");
-        assert_eq!(card["outcome"], "declined");
-        assert_eq!(card["iso8583_response_code"], "05"); // declined → 05
-        assert!(card["auth_code"].is_string());
 
-        let approved_req = SandboxSimulateRequest {
-            outcome: Some("approved".into()),
-            ..req.clone()
-        };
-        assert_eq!(
-            sandbox_card_result(&approved_req)["iso8583_response_code"],
-            "00"
-        );
-
-        let ct = sandbox_credit_transfer_result(&req);
-        assert_eq!(ct["simulation"], "credit_transfer");
-        assert_eq!(ct["scheme"], "SEPA_CT");
-
-        let sw = sandbox_swift_result(&req);
-        assert_eq!(sw["simulation"], "swift_agi");
-        assert_eq!(sw["mt"], "pacs.008");
-
-        let fw = sandbox_fedwire_result(&req);
-        assert_eq!(fw["simulation"], "fedwire");
-        assert!(
-            fw["note"].as_str().unwrap().contains("Sandbox"),
-            "every envelope carries the sandbox-only note"
-        );
-    }
-
-    /// Sandbox default outcome per family (no outcome supplied).
-    #[test]
-    fn sandbox_default_outcomes() {
-        let bare = SandboxSimulateRequest {
-            card_id: None,
-            instruction_id: None,
-            amount: None,
-            currency: None,
-            outcome: None,
-        };
-        assert_eq!(sandbox_card_result(&bare)["outcome"], "approved");
-        assert_eq!(
-            sandbox_credit_transfer_result(&bare)["outcome"],
-            "completed"
-        );
-        assert_eq!(sandbox_swift_result(&bare)["outcome"], "acknowledged");
-        assert_eq!(sandbox_fedwire_result(&bare)["outcome"], "completed");
-    }
 
     /// default_expiry_batch: the Cron proxy-back batch cap.
     #[test]
@@ -6813,180 +6199,85 @@ mod pay_api_tests {
 
 // ── The device wallet token simulator (SIM-3) ───────────────────────────────
 
-/// One run of the device wallet token simulator: provision a token for a card
-/// into a wallet, or move an issued token through its lifecycle.
-///
-/// The simulator plays the token requestor and the token service provider of
-/// the EMV tokenisation specification. It holds no authority of its own: the
-/// card the request names must belong to the caller's environment and be
-/// active, and the sandbox feature gate must be on.
-#[derive(Debug, Deserialize, Serialize, ToSchema)]
-pub struct WalletTokenSimulateRequest {
-    /// The card the token is for.
-    pub card_id: Uuid,
-    /// The token requestor's identifier (the wallet's own id with the TSP).
-    pub token_requestor_id: String,
-    /// The device the token is provisioned onto: `phone`, `watch`, `tablet`
-    /// or `wearable`.
-    pub device_type: String,
-}
 
-/// What the token simulator answers: the issued token, its payment account
-/// reference and the token row it produced.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct WalletTokenSimulateResponse {
-    pub id: Uuid,
-    pub simulation_type: String,
-    /// Always `true`: the simulator never contacts a real token service
-    /// provider.
-    pub simulated: bool,
-    pub card_id: Uuid,
-    /// The stored token row, when one was issued.
-    pub token_id: Option<Uuid>,
-    pub token_requestor_id: String,
-    pub device_type: String,
-    pub token_state: String,
-    pub token_reference: Option<String>,
-    /// The payment account reference (PAR): the stable id behind the PAN.
-    pub payment_account_reference: Option<String>,
-    /// Why the request was refused, when it was.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub refusal: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
 
-/// `POST /v1/sandbox/wallet-tokens/simulate` - issue a device wallet token for
-/// a card, under the EMV tokenisation specification.
-///
-/// The simulator issues the token and its payment account reference through
-/// the scripted flow in `wallet_token_simulator`, and records the token
-/// against the card in `payments.card_tokens` (the same row a real token
-/// service provider's issuance produces). A frozen, cancelled or unknown card
-/// is refused: eligibility is the issuer's gate.
-#[utoipa::path(
-    post,
-    path = "/v1/sandbox/wallet-tokens/simulate",
-    request_body = WalletTokenSimulateRequest,
-    responses(
-        (status = 200, description = "The issued token and its payment account reference", body = WalletTokenSimulateResponse),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Missing bank8:payments:sandbox:write"),
-        (status = 404, description = "Card not found"),
-        (status = 422, description = "The card is not eligible, or the request is malformed"),
-        (status = 503, description = "The sandbox feature gate is off"),
-    ),
-    security(("bank8:payments:sandbox:write" = [])),
-    tag = "sandbox",
-)]
-pub async fn sandbox_simulate_wallet_token(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<WalletTokenSimulateRequest>,
-) -> Result<Json<WalletTokenSimulateResponse>, (StatusCode, String)> {
-    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
-    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
-    crate::policy::require(
-        &state.policy,
-        &a,
-        &headers,
-        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
-    )
-    .await?;
-    let env_id = a.env_id();
-
-    let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, env_id).await;
-
-    // The card must exist in this environment and be active: a frozen,
-    // cancelled or unknown card is not eligible for tokenisation.
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM cards WHERE id = $1 AND env_id = $2")
-            .bind(req.card_id)
-            .bind(env_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(err_db)?;
-    let Some(status) = status else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("card {} not found", req.card_id),
-        ));
-    };
-    let eligible = status == "active";
-
-    // The token's position on the card: a re-provision after a delete is a new
-    // token, never the same reference as the deleted one.
-    let sequence: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM card_tokens WHERE card_id = $1 AND env_id = $2",
-    )
-    .bind(req.card_id)
-    .bind(env_id)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(err_db)?;
-
-    let request = crate::wallet_token_simulator::TokenRequest {
-        token_requestor_id: req.token_requestor_id.clone(),
-        device_type: req.device_type.clone(),
-        card_eligible: eligible,
-    };
-    let issued = crate::wallet_token_simulator::issue_token(
-        req.card_id,
-        &request,
-        u32::try_from(sequence).unwrap_or(u32::MAX),
-    );
-
-    let (token_id, token_state) = match (&issued.refusal, &issued.token_reference) {
-        (None, Some(reference)) => {
-            let row = sqlx::query(
-                r#"INSERT INTO card_tokens
-                       (env_id, card_id, token_requestor_id, token_status,
-                        token_reference, device_type)
-                   VALUES ($1, $2, $3, 'active', $4, $5)
-                   RETURNING id"#,
-            )
-            .bind(env_id)
-            .bind(req.card_id)
-            .bind(req.token_requestor_id.trim())
-            .bind(reference)
-            .bind(req.device_type.trim())
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(err_db)?;
-            (Some(row.get::<Uuid, _>("id")), "active".to_string())
-        }
-        _ => (None, "refused".to_string()),
-    };
-
-    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
-    let result = serde_json::json!({
-        "card_id": req.card_id,
-        "device_type": req.device_type,
-        "token_reference": issued.token_reference,
-        "payment_account_reference": issued.payment_account_reference,
-        "token_state": token_state,
-        "refusal": issued.refusal,
-    });
-    let id = record_sandbox(&mut conn, env_id, "wallet_token", &input, &result).await?;
-    conn.commit().await.map_err(err_db)?;
-
-    Ok(Json(WalletTokenSimulateResponse {
-        id,
-        simulation_type: "wallet_token".into(),
-        simulated: true,
-        card_id: req.card_id,
-        token_id,
-        token_requestor_id: req.token_requestor_id.trim().to_string(),
-        device_type: req.device_type.trim().to_string(),
-        token_state,
-        token_reference: issued.token_reference,
-        payment_account_reference: issued.payment_account_reference,
-        refusal: issued.refusal,
-        created_at: chrono::Utc::now(),
-    }))
-}
 
 // ── Device wallet provisioning (BRD-11) ─────────────────────────────────────
+
+/// Ask the configured token service provider (the Simul8:Cards simulator)
+/// for a wallet token reference.
+///
+/// # Errors
+///
+/// 503 when no token service provider is configured; 502 when it cannot be
+/// reached, refuses, or answers without a reference.
+async fn request_token_from_provider(
+    state: &AppState,
+    env_id: Uuid,
+    card_id: Uuid,
+    token_requestor_id: &str,
+    device_type: &str,
+    token_sequence: u32,
+) -> Result<String, (StatusCode, String)> {
+    let base = state.config.simul8_cards_url.trim_end_matches('/');
+    if base.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no token service provider is configured for this environment and no token reference was supplied".into(),
+        ));
+    }
+    let http = state.config.simul8_http.clone().ok_or((
+        StatusCode::BAD_GATEWAY,
+        "the token service provider transport is unavailable".to_string(),
+    ))?;
+    let body = serde_json::json!({
+        "card_id": card_id,
+        "token_requestor_id": token_requestor_id,
+        "device_type": device_type,
+        "card_eligible": true,
+        "token_sequence": token_sequence,
+    });
+    let url = format!("{base}/v1/wallet-token/issue");
+    let req = sentin8::middleware::attach_context_to(
+        http.post(&url).json(&body),
+        None,
+        Some(&sentin8::middleware::TenantMarker {
+            env_id: Some(env_id.to_string()),
+            ..Default::default()
+        }),
+    );
+    match tokio::time::timeout(std::time::Duration::from_secs(3), req.send()).await {
+        Ok(Ok(resp)) if resp.status().is_success() => {
+            let v: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("invalid token provider answer: {e}")))?;
+            v.get("token_reference")
+                .and_then(|r| r.as_str())
+                .map(str::to_string)
+                .ok_or((
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "the token service provider refused: {}",
+                        v.get("refusal").and_then(|r| r.as_str()).unwrap_or("no reference")
+                    ),
+                ))
+        }
+        Ok(Ok(resp)) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("the token service provider answered {}", resp.status()),
+        )),
+        Ok(Err(e)) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("the token service provider could not be reached: {e}"),
+        )),
+        Err(_) => Err((
+            StatusCode::BAD_GATEWAY,
+            "the token service provider did not answer in time".to_string(),
+        )),
+    }
+}
+
 
 /// Offer a card to a device wallet: the body of
 /// `POST /v1/cards/{id}/wallet-tokens`.
@@ -7100,33 +6391,30 @@ pub async fn provision_wallet_token(
     .await
     .map_err(err_db)?;
 
-    let request = crate::wallet_token_simulator::TokenRequest {
-        token_requestor_id: req.token_requestor_id.clone(),
-        device_type: req.device_type.clone(),
-        card_eligible: true,
-    };
-    let issued = crate::wallet_token_simulator::issue_token(
-        id,
-        &request,
-        u32::try_from(sequence).unwrap_or(u32::MAX),
-    );
-    let Some(derived_reference) = issued.token_reference.clone() else {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            issued
-                .refusal
-                .unwrap_or_else(|| "the wallet request is malformed".into()),
-        ));
-    };
-    // A live token service provider's reference wins over the simulator's
-    // derived one: the device stores the token the provider issued.
-    let reference = req
+    // The token reference is the token service provider's: the device
+    // supplies the one the provider issued, or - when the environment
+    // adopted the token service provider simulator - the request asks it.
+    // No provider configured and no reference supplied fails closed.
+    let reference = match req
         .token_reference
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or(derived_reference);
+    {
+        Some(provided) => provided.to_string(),
+        None => {
+            let issued = request_token_from_provider(
+                &state,
+                env_id,
+                id,
+                &req.token_requestor_id,
+                &req.device_type,
+                u32::try_from(sequence).unwrap_or(u32::MAX),
+            )
+            .await?;
+            issued
+        }
+    };
 
     let row = sqlx::query(
         r#"INSERT INTO card_tokens
@@ -7180,378 +6468,18 @@ pub async fn provision_wallet_token(
         device_type: req.device_type.trim().to_string(),
         token_status: "active".into(),
         token_reference: Some(reference),
-        payment_account_reference: issued.payment_account_reference,
+        payment_account_reference: Some(crate::wallet_token::payment_account_reference(id)),
         created_at,
     }))
 }
 
 // ── The outbound scheme simulator (SIM-6) ────────────────────────────────────
 
-/// One run of the outbound scheme simulator: a transfer sent out on one of the
-/// schemes the service speaks, with the answer the receiving scheme gives.
-#[derive(Debug, Deserialize, Serialize, ToSchema)]
-pub struct SchemeSimulateRequest {
-    /// The scheme channel: `domestic`, `cross_border` or `real_time`.
-    pub channel: String,
-    /// The answer the scheme gives: `accepted`, `accepted_pending_settlement`,
-    /// `pending` or `rejected`.
-    #[serde(default)]
-    pub answer: Option<String>,
-    /// The bank's original outgoing message id (the `pacs.008` MsgId).
-    pub original_msg_id: String,
-    /// The transfer's UETR (the ISO 20022 end-to-end transaction reference).
-    pub uetr: String,
-    /// The amount, as a decimal string in the currency's major units.
-    pub amount: String,
-    /// The currency the amount is in (a three-letter code).
-    pub currency: String,
-    /// When the scheme returns the money (a `pacs.004`), the return reason code.
-    #[serde(default)]
-    pub return_reason: Option<String>,
-}
 
-/// What the scheme simulator answers: the acknowledgement document and the
-/// status it carries.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct SchemeSimulateResponse {
-    pub id: Uuid,
-    pub simulation_type: String,
-    /// Always `true`: the simulator never contacts a real scheme.
-    pub simulated: bool,
-    pub channel: String,
-    pub payment_system: String,
-    /// The ISO 20022 transaction status code (`ACSC`, `ACSP`, `PDNG`, `RJCT`).
-    pub status_code: String,
-    /// The `pacs.002` acknowledgement document, as the scheme's validator
-    /// reads it.
-    pub acknowledgement: JsonValue,
-    /// The `pacs.004` return document, when the scheme returns the money.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub return_message: Option<JsonValue>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
 
-/// `POST /v1/sandbox/schemes/simulate` - play the receiving scheme's answer to
-/// an outbound transfer: a domestic transfer, a cross-border transfer or a
-/// real-time payment, acknowledged in the ISO 20022 messages the service
-/// already implements.
-///
-/// The simulator is a pure script (`scheme_simulator`): the acknowledgement is
-/// a `pacs.002` payment status report the service's own validator accepts, and
-/// a return is a `pacs.004`. It answers only where the sandbox feature gate is
-/// on and records what it scripted.
-#[utoipa::path(
-    post,
-    path = "/v1/sandbox/schemes/simulate",
-    request_body = SchemeSimulateRequest,
-    responses(
-        (status = 200, description = "The scheme's acknowledgement and status", body = SchemeSimulateResponse),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Missing bank8:payments:sandbox:write"),
-        (status = 422, description = "Unknown channel, answer or a malformed amount"),
-        (status = 503, description = "The sandbox feature gate is off"),
-    ),
-    security(("bank8:payments:sandbox:write" = [])),
-    tag = "sandbox",
-)]
-pub async fn sandbox_simulate_scheme(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<SchemeSimulateRequest>,
-) -> Result<Json<SchemeSimulateResponse>, (StatusCode, String)> {
-    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
-    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
-    crate::policy::require(
-        &state.policy,
-        &a,
-        &headers,
-        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
-    )
-    .await?;
-
-    use crate::scheme_simulator as sim;
-    let channel = sim::SchemeChannel::parse(&req.channel).ok_or((
-        StatusCode::UNPROCESSABLE_ENTITY,
-        format!(
-            "unknown channel '{}': expected domestic, cross_border or real_time",
-            req.channel
-        ),
-    ))?;
-    let answer_word = req.answer.as_deref().unwrap_or("accepted");
-    let answer = sim::SchemeAnswer::parse(answer_word).ok_or((
-        StatusCode::UNPROCESSABLE_ENTITY,
-        format!(
-            "unknown answer '{answer_word}': expected accepted, accepted_pending_settlement, pending or rejected"
-        ),
-    ))?;
-    // The amount must be a positive decimal and the currency a three-letter
-    // code: the ISO 20022 amount fields carry decimals, never floats.
-    let amount: rust_decimal::Decimal = req.amount.trim().parse().map_err(|_| {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("amount '{}' is not a decimal number", req.amount),
-        )
-    })?;
-    if amount <= rust_decimal::Decimal::ZERO {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "amount must be positive".into(),
-        ));
-    }
-    let currency = req.currency.trim().to_ascii_uppercase();
-    if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("currency '{currency}' is not a three-letter currency code"),
-        ));
-    }
-    if req.uetr.trim().is_empty() || req.original_msg_id.trim().is_empty() {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "a scheme acknowledgement needs the original message id and the UETR".into(),
-        ));
-    }
-
-    let amount_text = amount.to_string();
-    let acknowledgement = sim::pacs002_ack(
-        channel,
-        answer,
-        req.original_msg_id.trim(),
-        req.uetr.trim(),
-        &amount_text,
-        &currency,
-    );
-    sim::validate_ack(&acknowledgement).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    // A rejection may be accompanied by the scheme returning the money.
-    let return_message = if answer == sim::SchemeAnswer::Rejected {
-        req.return_reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(|reason| {
-                sim::pacs004_return(
-                    req.original_msg_id.trim(),
-                    req.uetr.trim(),
-                    &amount_text,
-                    &currency,
-                    reason,
-                )
-            })
-    } else {
-        None
-    };
-
-    let env_id = a.env_id();
-    let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, env_id).await;
-    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
-    let result = serde_json::json!({
-        "channel": channel.as_str(),
-        "payment_system": channel.payment_system(),
-        "status_code": answer.status_code(),
-        "acknowledgement": acknowledgement,
-        "return_message": return_message,
-    });
-    let id = record_sandbox(&mut conn, env_id, "outbound_scheme", &input, &result).await?;
-    conn.commit().await.map_err(err_db)?;
-
-    Ok(Json(SchemeSimulateResponse {
-        id,
-        simulation_type: "outbound_scheme".into(),
-        simulated: true,
-        channel: channel.as_str().to_string(),
-        payment_system: channel.payment_system().to_string(),
-        status_code: answer.status_code().to_string(),
-        acknowledgement,
-        return_message,
-        created_at: chrono::Utc::now(),
-    }))
-}
 
 // ── The ISO 20022 card transaction simulator (SIM-2) ─────────────────────────
 
-/// One run of the ISO 20022 card transaction simulator: a scene carried as
-/// `caaa` card transaction messages in XML with a business application header.
-#[derive(Debug, Deserialize, Serialize, ToSchema)]
-pub struct CardTransactionSimulateRequest {
-    /// The scene to play: `approve`, `partial_approval`,
-    /// `decline_insufficient_availability`, `decline_frozen_card`,
-    /// `decline_lost_card` or `slow_response`.
-    pub scene: String,
-    /// The acquirer's reference (the end-to-end id).
-    pub reference: String,
-    /// The card's primary account number, as the message carries it.
-    pub pan: String,
-    /// The amount, as a decimal string in the currency's major units.
-    pub amount: String,
-    /// The currency's ISO 4217 alphabetic code.
-    pub currency: String,
-    /// The merchant's identifier (the acceptor id).
-    pub acceptor_id: String,
-    /// The approved amount on a partial approval, when the scene is one.
-    #[serde(default)]
-    pub partial_amount: Option<String>,
-}
 
-/// What the ISO 20022 card transaction simulator answers: the request and the
-/// response as XML documents, each with its business application header.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct CardTransactionSimulateResponse {
-    pub id: Uuid,
-    pub simulation_type: String,
-    /// Always `true`: the simulator never contacts a real network.
-    pub simulated: bool,
-    pub scene: String,
-    /// The `caaa.001` acceptor authorisation request (XML).
-    pub request: String,
-    /// The `caaa.002` acceptor authorisation response (XML).
-    pub response: String,
-    /// The response code the response carries (the external code set).
-    pub response_code: String,
-    /// The currency the amount is in (the ISO 4217 code).
-    pub currency: String,
-    pub reference: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
 
-/// `POST /v1/sandbox/cards/iso20022/simulate` - play one card authorization
-/// scene as ISO 20022 `caaa` card transaction messages in XML.
-///
-/// The simulator builds the `caaa.001` request and the `caaa.002` response with
-/// a business application header, formats the amount at the currency's ISO
-/// 4217 minor unit, and validates each message with the simulator's own
-/// structural check. It answers only where the sandbox feature gate is on and
-/// records what it scripted.
-#[utoipa::path(
-    post,
-    path = "/v1/sandbox/cards/iso20022/simulate",
-    request_body = CardTransactionSimulateRequest,
-    responses(
-        (status = 200, description = "The scripted XML messages and response code", body = CardTransactionSimulateResponse),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Missing bank8:payments:sandbox:write"),
-        (status = 422, description = "Unknown scene, unknown ISO 4217 currency or a malformed amount"),
-        (status = 503, description = "The sandbox feature gate is off"),
-    ),
-    security(("bank8:payments:sandbox:write" = [])),
-    tag = "sandbox",
-)]
-pub async fn sandbox_simulate_card_iso20022(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CardTransactionSimulateRequest>,
-) -> Result<Json<CardTransactionSimulateResponse>, (StatusCode, String)> {
-    let a = auth::verify(&state.workload_registry, &state.config, &headers).await?;
-    auth::require_feature(&state.config, crate::config::FeatureGate::Sandbox)?;
-    crate::policy::require(
-        &state.policy,
-        &a,
-        &headers,
-        sentin8::shield::EvalTarget::new("bank8:payments:sandbox:write"),
-    )
-    .await?;
 
-    use crate::card_transaction_simulator as sim;
-    let scene = sim::Scene::parse(&req.scene).ok_or((
-        StatusCode::UNPROCESSABLE_ENTITY,
-        format!(
-            "unknown scene '{}': expected approve, partial_approval, decline_insufficient_availability, decline_frozen_card, decline_lost_card or slow_response",
-            req.scene
-        ),
-    ))?;
-    let currency = req.currency.trim().to_ascii_uppercase();
-    if !sim::is_iso4217(&currency) {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("currency '{currency}' is not on the ISO 4217 code list"),
-        ));
-    }
-    if req.reference.trim().is_empty()
-        || req.pan.trim().is_empty()
-        || req.acceptor_id.trim().is_empty()
-    {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "a card transaction needs a reference, a card number and an acceptor".into(),
-        ));
-    }
-    if scene == sim::Scene::PartialApproval && req.partial_amount.is_none() {
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "partial_amount is required for a partial approval".into(),
-        ));
-    }
-    // A synthetic message id: the script carries no clock, so the id is
-    // derived from the reference and the scene.
-    let synthetic_id = |kind: &str| {
-        format!(
-            "{kind}-{}",
-            Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                format!("iso20022|{kind}|{}|{}", req.reference, scene.as_str()).as_bytes()
-            )
-        )
-    };
-    let txn = sim::Transaction {
-        reference: req.reference.trim().to_string(),
-        pan: req.pan.trim().to_string(),
-        amount: req.amount.trim().to_string(),
-        currency: currency.clone(),
-        acceptor_id: req.acceptor_id.trim().to_string(),
-    };
-    let request_header = sim::Header {
-        biz_msg_idr: synthetic_id("req"),
-        msg_def_idr: sim::MSG_DEF_AUTHORISATION_REQUEST.to_string(),
-        cre_dt: "2000-01-01T00:00:00Z".into(),
-        from: "acceptor".into(),
-        to: "issuer".into(),
-    };
-    let response_header = sim::Header {
-        biz_msg_idr: synthetic_id("rsp"),
-        msg_def_idr: sim::MSG_DEF_AUTHORISATION_RESPONSE.to_string(),
-        cre_dt: "2000-01-01T00:00:00Z".into(),
-        from: "issuer".into(),
-        to: "acceptor".into(),
-    };
-    let request_xml = sim::authorisation_request(&request_header, &txn, scene)
-        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    let response_xml =
-        sim::authorisation_response(&response_header, &txn, scene, req.partial_amount.as_deref())
-            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    sim::validate_message(&request_xml).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    sim::validate_message(&response_xml).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    let env_id = a.env_id();
-    let mut conn = state.pool.begin().await.map_err(err_db)?;
-    set_tenant_context(&mut *conn, env_id).await;
-    let input = serde_json::to_value(&req).unwrap_or(JsonValue::Null);
-    let result = serde_json::json!({
-        "scene": scene.as_str(),
-        "request": request_xml,
-        "response": response_xml,
-        "response_code": scene.response_code(),
-        "currency": currency,
-    });
-    let id = record_sandbox(
-        &mut conn,
-        env_id,
-        "card_transaction_iso20022",
-        &input,
-        &result,
-    )
-    .await?;
-    conn.commit().await.map_err(err_db)?;
-
-    Ok(Json(CardTransactionSimulateResponse {
-        id,
-        simulation_type: "card_transaction_iso20022".into(),
-        simulated: true,
-        scene: scene.as_str().to_string(),
-        request: request_xml,
-        response: response_xml,
-        response_code: scene.response_code().to_string(),
-        currency,
-        reference: req.reference.trim().to_string(),
-        created_at: chrono::Utc::now(),
-    }))
-}

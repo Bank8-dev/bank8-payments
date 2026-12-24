@@ -845,51 +845,6 @@ pub fn routes(
             "/v1/cards/products/{id}/account-ranges",
             get(crate::pay_api::list_card_product_account_ranges),
         )
-        // : sandbox (FeatureGate::Sandbox).
-        .route(
-            "/v1/sandbox/cards/simulate",
-            post(crate::pay_api::sandbox_simulate_card_txn),
-        )
-        // The ISO 8583 authorization simulator (DESIGN.md "The ISO 8583
-        // authorization simulator"): plays a scene against the switch over
-        // the wire format a network uses.
-        .route(
-            "/v1/sandbox/cards/iso8583/simulate",
-            post(crate::pay_api::sandbox_simulate_iso8583),
-        )
-        // The ISO 20022 card transaction simulator (SIM-2, DESIGN.md "The ISO
-        // 20022 card transaction simulator"): the same flows as `caaa` XML
-        // messages with a business application header.
-        .route(
-            "/v1/sandbox/cards/iso20022/simulate",
-            post(crate::pay_api::sandbox_simulate_card_iso20022),
-        )
-        // The device wallet token simulator (SIM-3, DESIGN.md "The device
-        // wallet token simulator"): issues a token and its payment account
-        // reference for a card.
-        .route(
-            "/v1/sandbox/wallet-tokens/simulate",
-            post(crate::pay_api::sandbox_simulate_wallet_token),
-        )
-        .route(
-            "/v1/sandbox/credit-transfers/simulate",
-            post(crate::pay_api::sandbox_simulate_credit_transfer),
-        )
-        // The outbound scheme simulator (SIM-6, DESIGN.md "The outbound scheme
-        // simulator"): acknowledges a domestic, cross-border or real-time
-        // transfer in the ISO 20022 message set.
-        .route(
-            "/v1/sandbox/schemes/simulate",
-            post(crate::pay_api::sandbox_simulate_scheme),
-        )
-        .route(
-            "/v1/sandbox/swift-agi/simulate",
-            post(crate::pay_api::sandbox_simulate_swift_agi),
-        )
-        .route(
-            "/v1/sandbox/fedwire/simulate",
-            post(crate::pay_api::sandbox_simulate_fedwire),
-        )
         .route(
             "/v1/sandbox/instructions/{id}/resume",
             post(crate::pay_api::sandbox_resume_instruction),

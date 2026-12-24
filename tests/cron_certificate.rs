@@ -337,7 +337,7 @@ fn the_card_token_lifecycle_is_the_token_simulators_forward_only_rule() {
         "the read returns the token's real lifecycle column"
     );
     // The simulator's transition table is what the spec says it is.
-    use bank8_payments_server::wallet_token_simulator::{
+    use bank8_payments_server::wallet_token::{
         transition_is_legal, TokenState, TokenTransition,
     };
     assert!(!transition_is_legal(
@@ -387,8 +387,12 @@ fn a_card_can_be_offered_to_a_device_wallet_and_the_token_recorded() {
         "the provisioning emits its event"
     );
     assert!(
-        body.contains("wallet_token_simulator::issue_token("),
-        "the token reference and PAR come from the tokenisation script"
+        body.contains("request_token_from_provider("),
+        "the token reference comes from the configured token service provider"
+    );
+    assert!(
+        body.contains("crate::wallet_token::payment_account_reference("),
+        "the PAR is derived from the card"
     );
     assert!(
         !body.contains("encrypted_pan"),
@@ -475,106 +479,36 @@ fn an_outbound_transfer_names_its_scheme_and_its_currency() {
 }
 
 #[test]
-fn the_outbound_scheme_simulator_acknowledges_in_iso20022() {
-    // SIM-6: the outbound scheme simulator answers a domestic, cross-border or
-    // real-time transfer in the ISO 20022 message set the service implements.
-    let api = src("src/pay_api.rs");
-    let start = api
-        .find("pub async fn sandbox_simulate_scheme(")
-        .expect("the scheme simulator handler");
-    let rest = &api[start..];
-    let end = rest.find("\n/// ").unwrap_or(rest.len());
-    let body = &rest[..end];
+fn the_outbound_scheme_simulator_lives_in_the_extension() {
+    // SIM-6 (migrated to Simul8:Payments): the receiving scheme is an outside
+    // party. The bank's own service no longer carries the scheme simulator; an
+    // environment that adopted it points a payments integration at it.
+    let sim = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("src/scheme_simulator.rs");
     assert!(
-        body.contains("sim::pacs002_ack(") && body.contains("sim::pacs004_return("),
-        "the acknowledgement is a pacs.002 and a return is a pacs.004"
+        !sim.exists(),
+        "the in-service scheme simulator has been removed; Simul8:Payments owns it"
     );
+    let config = src("src/config.rs");
     assert!(
-        body.contains("sim::validate_ack("),
-        "the acknowledgement is validated by the service's own check"
-    );
-    assert!(
-        body.contains("INSERT") || body.contains("record_sandbox("),
-        "the simulator records what it scripted"
-    );
-
-    let sim = src("src/scheme_simulator.rs");
-    assert!(
-        sim.contains("pub const SIMULATED: bool = true;"),
-        "the module is marked simulated"
-    );
-    assert!(
-        sim.contains("FIToFIPmtStsRpt") && sim.contains("FIToFICstmrCdtTrf"),
-        "the documents are the ISO 20022 message set"
-    );
-    assert!(
-        sim.contains("ACSC")
-            && sim.contains("ACSP")
-            && sim.contains("PDNG")
-            && sim.contains("RJCT"),
-        "the transaction status codes are the ISO 20022 set"
-    );
-
-    let server = src("src/server.rs");
-    assert!(
-        server.contains("/v1/sandbox/schemes/simulate"),
-        "the simulator route is served"
+        config.contains("BANK8_PAYMENTS_SIMUL8_CARDS_URL"),
+        "the simulator is configured per environment, never defaulted"
     );
 }
+
 
 #[test]
-fn the_iso20022_card_transaction_simulator_emits_caaa_xml_with_a_header() {
-    // SIM-2: the card flows as ISO 20022 caaa XML messages with a business
-    // application header and an ISO 4217 currency.
-    let sim = src("src/card_transaction_simulator.rs");
+fn the_iso20022_card_transaction_simulator_lives_in_the_extension() {
+    // SIM-2 (migrated to Simul8:Cards): the ISO 20022 caaa card flow is an
+    // outside party. The in-service simulator module is removed.
+    let sim = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("src/card_transaction_simulator.rs");
     assert!(
-        sim.contains("pub const SIMULATED: bool = true;"),
-        "the module is marked simulated"
-    );
-    assert!(
-        sim.contains("caaa.001.001.09")
-            && sim.contains("caaa.002.001.09")
-            && sim.contains("caaa.003.001.09")
-            && sim.contains("caaa.004.001.09"),
-        "the four caaa message families are defined"
-    );
-    assert!(
-        sim.contains("AppHdr") && sim.contains("BizMsgIdr") && sim.contains("MsgDefIdr"),
-        "every message carries a business application header"
-    );
-    assert!(
-        sim.contains("ISO4217") && sim.contains("minor_units"),
-        "the amount is formatted at the currency's ISO 4217 minor unit"
-    );
-    assert!(
-        sim.contains("pub fn validate_message("),
-        "the simulator carries its own structural validation"
-    );
-    let api = src("src/pay_api.rs");
-    let start = api
-        .find("pub async fn sandbox_simulate_card_iso20022(")
-        .expect("the ISO 20022 card simulator handler");
-    let rest = &api[start..];
-    let end = rest.find("\n/// ").unwrap_or(rest.len());
-    let body = &rest[..end];
-    assert!(
-        body.contains("is_iso4217("),
-        "a currency outside the ISO 4217 list is refused"
-    );
-    assert!(
-        body.contains("sim::validate_message("),
-        "the generated messages are validated"
-    );
-    assert!(
-        body.contains("record_sandbox("),
-        "the simulator records what it scripted"
-    );
-    let server = src("src/server.rs");
-    assert!(
-        server.contains("/v1/sandbox/cards/iso20022/simulate"),
-        "the simulator route is served"
+        !sim.exists(),
+        "the in-service card transaction simulator has been removed; Simul8:Cards owns it"
     );
 }
+
 
 #[test]
 fn the_admin_data_plane_reads_the_operators_environment_in_a_transaction() {

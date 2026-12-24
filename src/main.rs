@@ -27,7 +27,6 @@ mod b8_flows;
 #[allow(dead_code)]
 mod calendars;
 #[allow(dead_code)]
-mod card_transaction_simulator;
 // `cards` is a library: lib.rs exposes it whole and its tests exercise the full
 // API, but the worker only reaches the token path. CI denies warnings, so the
 // unused remainder would fail the blocking build gate.
@@ -56,7 +55,6 @@ mod worker;
 #[allow(dead_code)]
 mod admin_ui;
 #[allow(dead_code)]
-mod debit_rail_simulator;
 #[allow(dead_code)]
 mod host_functions;
 #[allow(dead_code)]
@@ -68,9 +66,7 @@ mod interruption;
 #[allow(dead_code)]
 mod iso8583;
 #[allow(dead_code)]
-mod iso8583_simulator;
 #[allow(dead_code)]
-mod iso8583_wire;
 #[allow(dead_code)]
 mod load_test;
 #[allow(dead_code)]
@@ -116,7 +112,6 @@ mod rule_execution;
 #[allow(dead_code)]
 mod rules;
 #[allow(dead_code)]
-mod scheme_simulator;
 #[allow(dead_code)]
 mod sepa_flows;
 #[allow(dead_code)]
@@ -134,7 +129,6 @@ mod transfers;
 #[allow(dead_code)]
 mod visa_dps;
 #[allow(dead_code)]
-mod wallet_token_simulator;
 
 use utoipa::OpenApi;
 
@@ -150,3 +144,4 @@ async fn main() -> anyhow::Result<()> {
     )
     .await
 }
+mod wallet_token;

@@ -34,27 +34,9 @@ const SIMULATED_MODULES: &[(&str, &str)] = &[
     ("clu", "CLU configuration-pack import"),
     ("rule_execution", "RULE-engine execution"),
     ("load_test", "Load-test runner"),
-    // The ISO 8583 codec exists for the sandbox authorization simulator. It
-    // is reached only through that simulator's sandbox route, never as a
-    // route of its own.
-    (
-        "iso8583_wire",
-        "ISO 8583 codec for the authorization simulator",
-    ),
-    ("iso8583_simulator", "ISO 8583 authorization simulator"),
-    ("debit_rail_simulator", "Debit rail authorization simulator"),
-    (
-        "wallet_token_simulator",
-        "Device wallet token simulator (EMV tokenisation)",
-    ),
-    (
-        "scheme_simulator",
-        "Outbound scheme simulator (ISO 20022 acknowledgements)",
-    ),
-    (
-        "card_transaction_simulator",
-        "ISO 20022 card transaction simulator (caaa messages)",
-    ),
+    // The card scheme, wallet token and outbound payment simulators moved to
+    // the Simul8 extension: the bank's service no longer carries them. Only
+    // the remaining in-service adapters are guarded here.
 ];
 
 fn src_dir() -> &'static Path {

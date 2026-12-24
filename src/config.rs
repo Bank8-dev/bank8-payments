@@ -186,6 +186,15 @@ pub struct PaymentsConfig {
     /// caches are reused across every request (5-minute TTL each).
     /// Cloning is cheap (the caches live behind an `Arc`).
     pub sentin8_auth_client: AuthClient,
+    /// The Simul8:Cards base URL - an environment that adopted the card
+    /// scheme simulator (the token service provider, the ISO 8583 network,
+    /// the scheme) points this at the simulator. Empty keeps the real party.
+    /// Nothing defaults to a simulator.
+    pub simul8_cards_url: String,
+    /// Certificate-presenting transport for the `bank8-payments-simul8`
+    /// workload: the card scheme simulator is an outside party reached over
+    /// TLS with this workload's certificate.
+    pub simul8_http: Option<reqwest::Client>,
 }
 
 impl PaymentsConfig {
@@ -240,6 +249,11 @@ impl PaymentsConfig {
                 }),
             features: FeatureGates::from_env(),
             flow_http: None,
+            simul8_cards_url: env::var("BANK8_PAYMENTS_SIMUL8_CARDS_URL")
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_string(),
+            simul8_http: None,
             sentin8_auth_client: AuthClient::new(ClientOptions {
                 base_url: env::var("SENTIN8_AUTH_ISSUER")
                     .unwrap_or_else(|_| cfg.sentin8_auth_issuer()),
