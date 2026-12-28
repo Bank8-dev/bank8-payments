@@ -48,7 +48,7 @@ anyhow = "1"
 rust_decimal = { version = "1", features = ["serde-with-str", "db-postgres"] }
 futures-util = "0.3"
 base64 = "0.22"
-# CAP-8: authenticated encryption for card PANs. A PAN is never stored
+# authenticated encryption for card PANs. A PAN is never stored
 # under a reversible obfuscation - AES-256-GCM with a random nonce gives
 # confidentiality AND tamper detection.
 aes-gcm = { version = "0.10", features = ["aes"] }
@@ -63,7 +63,7 @@ sentin8-func-sdk = { git = "https://github.com/Sentin8/sentin8-func", tag = "fun
 sentin8-secrets-sdk = { git = "https://github.com/Sentin8/sentin8-secrets", tag = "secrets-sdk-v1.0.2" }
 
 [dev-dependencies]
-# Shared Sentin8:Policy contract - one copy instead of eight (TST-11).
+# Shared Sentin8:Policy contract - one copy instead of eight.
 #
 # Pinned by tag like every other shared SDK, NOT by path: CI checks out one
 # repository, so a path dependency into a sibling directory cannot resolve and

@@ -55,7 +55,7 @@ pub enum ResourceType {
     ThreeDSRecord,
     Template,
     TemplateVersion,
-    /// One outbound transfer to a payee (BRD-12). Emits `created`, `posted`
+    /// One outbound transfer to a payee. Emits `created`, `posted`
     /// and `failed`.
     Transfer,
 }

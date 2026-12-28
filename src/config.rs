@@ -144,7 +144,7 @@ pub struct PaymentsConfig {
     /// (design §10). The default schedules are declarative now: the
     /// registration's `schedules` section provisions them at enroll time.
     pub sentin8_cron_url: String,
-    /// Sentin8:Post base URL - the customer notices (BRD-13) land in the same
+    /// Sentin8:Post base URL - the customer notices land in the same
     /// messages inbox the app reads. Derived from the deployment domain.
     pub sentin8_post_url: String,
     /// Dev-only override token for Cron; production sources the token from
@@ -165,7 +165,7 @@ pub struct PaymentsConfig {
     /// provisioned: every authorization then declines with
     /// `decision_unavailable`, never an approval on a weaker channel.
     pub switch_http: Option<reqwest::Client>,
-    /// CAP-9: transport for forwarding movements to an externally-operated
+    /// transport for forwarding movements to an externally-operated
     /// core. `None` means the transport was not provisioned, and forwarding
     /// fails closed rather than booking locally.
     pub core_forward_http: Option<reqwest::Client>,

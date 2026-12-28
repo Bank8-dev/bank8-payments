@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! CAP-9: DB invariants for forwarding to an externally-operated core.
+//! DB invariants for forwarding to an externally-operated core.
 //!
 //! The forwarding ledger is the evidence that a movement was sent somewhere
 //! else. Two properties matter:

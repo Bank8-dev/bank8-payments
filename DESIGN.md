@@ -382,7 +382,7 @@ service. An environment that adopted them points
 over TLS with the `bank8-payments-simul8` workload certificate; an environment
 that configured none reaches the real party or fails exactly as it does today.
 
-- **Wallet token provisioning** (`POST /v1/cards/{id}/wallet-tokens`, BRD-11).
+- **Wallet token provisioning** (`POST /v1/cards/{id}/wallet-tokens`).
   The card must be the caller's own and active: a frozen, cancelled, unknown
   or someone else's card is refused (not found for another customer's, as
   every card read is). The token row lands in `payments.card_tokens` with the
@@ -625,7 +625,7 @@ shared across the whole authorization path:
 Admin/SDUI: `/v1/admin/ui/{page}` + `/v1/admin/{resource}` (policy-sets/
 relations/attributes shared pages + payments data plane).
 
-**The card book (BRD-14).** `GET /v1/admin/card-book` is the operator view of
+**The card book.** `GET /v1/admin/card-book` is the operator view of
 the card book: every authorization with the decision it read, the certificate
 that decision enforced, the hold that reserved it and the capture that settled
 it (or its capture state when none did). It is served as the `card-book` SDUI

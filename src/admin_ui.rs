@@ -292,7 +292,7 @@ fn cards_page() -> AdminUiPage {
 }
 
 fn card_book_page() -> AdminUiPage {
-    // BRD-14: the operator view of the card book - authorizations, the
+    // the operator view of the card book - authorizations, the
     // decision each read, the certificate it enforced, and the capture.
     AdminPage::new("Card book")
         .widget(SduiWidget::DataTable(WidgetDataTable {

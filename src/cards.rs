@@ -124,7 +124,7 @@ async fn load_card_state(
 /// `actor` is the authenticated subject that asked for the change (the
 /// operator or the customer app). It lands on the audit row, so the card's
 /// history answers WHO froze, unfroze, or activated a card, not just when
-/// (BRD-3: every action is recorded on the card's history).
+/// (every action is recorded on the card's history).
 pub async fn transition_card_state(
     conn: &mut sqlx::PgConnection,
     env_id: Uuid,
@@ -193,7 +193,7 @@ pub async fn transition_card_state(
     Ok(true)
 }
 
-// ── Card PAN protection (CAP-8) ──────────────────────────────────
+// ── Card PAN protection ──────────────────────────────────
 
 /// The name the card key is stored under, in each environment's secret store.
 pub const CARD_PAN_KEY_SECRET: &str = "secrets://bank8/payments/card_pan_key";
@@ -1648,7 +1648,7 @@ pub fn call_outseer_risk_analysis(
     })
 }
 
-// ── Card details reveal (BRD-4) ──────────────────────────────────────────
+// ── Card details reveal ──────────────────────────────────────────
 
 /// A card's clear details, returned exactly once per request and never
 /// stored.
@@ -1803,7 +1803,7 @@ pub async fn reveal_card_details(
     })
 }
 
-// ── Digital twin and standalone digital card (BRD-4) ────────────────────
+// ── Digital twin and standalone digital card ────────────────────
 
 /// The card's form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -2066,7 +2066,7 @@ mod tests {
         }
     }
 
-    // ── CAP-8: PAN protection ──────────────────────────────────
+    // ── PAN protection ──────────────────────────────────
 
     #[test]
     fn generate_data_key_is_32_bytes_of_entropy_and_never_repeats() {
@@ -2514,7 +2514,7 @@ mod tests {
         assert!(call_outseer_risk_analysis(&req).is_err());
     }
 
-    // ── BRD-4: reveal, twin, digital card ───────────────────────
+    // ── reveal, twin, digital card ───────────────────────
 
     #[test]
     fn masked_pan_keeps_only_the_last_four_digits() {

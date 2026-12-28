@@ -343,7 +343,7 @@
         "tags": [
           "payments-admin"
         ],
-        "summary": "`GET /v1/admin/card-book` - the operator view of the card book (BRD-14).",
+        "summary": "`GET /v1/admin/card-book` - the operator view of the card book.",
         "description": "Each row is an authorization with the decision it read, the certificate\nthat decision enforced, the hold that reserved it and the capture that\nsettled it (or its state when none did). Bounded to the latest 200.",
         "operationId": "list_card_book_admin",
         "responses": {
@@ -3632,7 +3632,7 @@
         "tags": [
           "cards"
         ],
-        "summary": "`POST /v1/cards/{id}/wallet-tokens` - offer a card to a device wallet and\nrecord the token against the card (BRD-11).",
+        "summary": "`POST /v1/cards/{id}/wallet-tokens` - offer a card to a device wallet and\nrecord the token against the card.",
         "description": "The card must be the caller's own and active: a frozen, cancelled or\nunknown card is refused. The token is recorded in `payments.card_tokens`\n(the same row the simulator's issuance produces) with the wallet, the\ndevice and the token reference, and the card's `card_token_id` points at\nthe token provisioned onto the device.\n\nThe card number is never returned: the device stores the TOKEN, and the\ntoken's reference is a surrogate the network resolves to the card at\nauthorisation time.",
         "operationId": "provision_wallet_token",
         "parameters": [
@@ -8628,7 +8628,7 @@
         "tags": [
           "transfers"
         ],
-        "summary": "`POST /v1/transfers` - an outbound transfer to a payee with a scheme\nchoice (BRD-12).",
+        "summary": "`POST /v1/transfers` - an outbound transfer to a payee with a scheme\nchoice.",
         "description": "The transfer is recorded first (pending), then the ledger posting moves the\nmoney: the payer's account is debited and the chosen scheme's clearing\naccount credited, in the transfer's own currency. The transfer is answered\n`posted` only when the ledger accepted the batch; a refused or unreachable\nledger leaves it `failed` with the reason, and the response says so. A\nrepeated idempotency key returns the recorded transfer and moves no second\nmoney.",
         "operationId": "create_transfer",
         "requestBody": {
@@ -9050,7 +9050,7 @@
       },
       "AdminCardBookRow": {
         "type": "object",
-        "description": "One card-book row (BRD-14): an authorization with its decision, certificate\nand capture.",
+        "description": "One card-book row an authorization with its decision, certificate\nand capture.",
         "required": [
           "id",
           "external_ref",
@@ -14630,7 +14630,7 @@
               "string",
               "null"
             ],
-            "description": "`active`, `suspended` or `deleted` (EMV token lifecycle, SIM-3)"
+            "description": "`active`, `suspended` or `deleted` (EMV token lifecycle)"
           }
         }
       },

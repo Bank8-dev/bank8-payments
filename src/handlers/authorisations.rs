@@ -651,7 +651,7 @@ async fn recorded_answer(
     Ok(row.as_ref().map(row_to_answer))
 }
 
-/// Send the customer the notice of a decision or a capture (BRD-13).
+/// Send the customer the notice of a decision or a capture.
 ///
 /// The notice lands in the customer's existing messages page: a Sentin8:Post
 /// message addressed to the customer's auth user, resolved through the
@@ -1258,7 +1258,7 @@ pub async fn authorise(
     };
     tx.commit().await.map_err(err_db)?;
 
-    // BRD-13: tell the customer, in plain words, what the decision was and
+    // tell the customer, in plain words, what the decision was and
     // why. Bounded and never fatal - the decision is recorded and stands; a
     // Post outage only skips the notice.
     if freshly_decided {
@@ -1871,7 +1871,7 @@ pub async fn capture(
         }
     }
 
-    // BRD-13: tell the customer, in plain words, what was taken and for how
+    // tell the customer, in plain words, what was taken and for how
     // much. Bounded and never fatal - the capture is settled and stands.
     let (subject, body) = crate::notices::capture_notice(
         &capturable.approved_amount,
@@ -2072,7 +2072,7 @@ async fn expire_unpresented(
 
 // ── Reconciliation: the unsynced hold and the owed draw ─────────────────────
 
-/// The result of one reconciliation sweep (BRD-15).
+/// The result of one reconciliation sweep.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReconcileSweepResult {
     /// Approved authorizations whose hold the engine had not recorded.

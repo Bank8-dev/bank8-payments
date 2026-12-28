@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! Outbound transfers to a payee (BRD-12, DESIGN.md "Transfers to a payee").
+//! Outbound transfers to a payee (DESIGN.md "Transfers to a payee").
 //!
 //! A transfer leaves the payer's own ledger account and is credited to the
 //! chosen scheme's clearing account, in the transfer's own currency. The
@@ -113,7 +113,7 @@ fn row_to_transfer(row: &sqlx::postgres::PgRow) -> TransferResponse {
 }
 
 /// `POST /v1/transfers` - an outbound transfer to a payee with a scheme
-/// choice (BRD-12).
+/// choice.
 ///
 /// The transfer is recorded first (pending), then the ledger posting moves the
 /// money: the payer's account is debited and the chosen scheme's clearing

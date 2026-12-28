@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! External core-banking forwarding (CAP-9).
+//! External core-banking forwarding.
 //!
 //! `GET /v1/cores/routing` answers *where* a movement should execute. This
 //! module is the part that actually executes it elsewhere.

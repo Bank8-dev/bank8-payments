@@ -742,7 +742,7 @@ CREATE INDEX IF NOT EXISTS idx_payments_card_sessions_token ON payments.card_ses
 SELECT payments.enable_rls('payments.card_sessions');
 -- ──────────────────────────────────────────────────────────────────────────
 -- PAY-API epic (2026-09-06) - business API completion tables.
--- PA-4: Payees (payment recipients, reusable).
+-- Payees (payment recipients, reusable).
 CREATE TABLE IF NOT EXISTS payments.payees (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -757,7 +757,7 @@ CREATE TABLE IF NOT EXISTS payments.payees (
 CREATE INDEX IF NOT EXISTS idx_payments_payees_env ON payments.payees (env_id);
 SELECT payments.enable_rls('payments.payees');
 
--- PA-6: Template presets (reusable payment-initiation presets per template).
+-- Template presets (reusable payment-initiation presets per template).
 CREATE TABLE IF NOT EXISTS payments.template_presets (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -769,7 +769,7 @@ CREATE TABLE IF NOT EXISTS payments.template_presets (
 CREATE INDEX IF NOT EXISTS idx_payments_template_presets_tpl ON payments.template_presets (template_id);
 SELECT payments.enable_rls('payments.template_presets');
 
--- PA-5: Membership directory versions (versioned membership directories).
+-- Membership directory versions (versioned membership directories).
 CREATE TABLE IF NOT EXISTS payments.membership_directory_versions (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -781,7 +781,7 @@ CREATE TABLE IF NOT EXISTS payments.membership_directory_versions (
 );
 SELECT payments.enable_rls('payments.membership_directory_versions');
 
--- PA-5: Instruction file specification versions + validation.
+-- Instruction file specification versions + validation.
 CREATE TABLE IF NOT EXISTS payments.instruction_file_specification_versions (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -793,7 +793,7 @@ CREATE TABLE IF NOT EXISTS payments.instruction_file_specification_versions (
 );
 SELECT payments.enable_rls('payments.instruction_file_specification_versions');
 
--- PA-14: Scheduled payments (v1beta) - standing orders / direct debits /
+-- Scheduled payments (v1beta) - standing orders / direct debits /
 -- future-dated transfers. Recurrence follows RFC 5545 RRULE (UTC-only;
 -- Sentin8:Cron is the scheduler).
 CREATE TABLE IF NOT EXISTS payments.scheduled_payments (
@@ -812,7 +812,7 @@ CREATE TABLE IF NOT EXISTS payments.scheduled_payments (
 CREATE INDEX IF NOT EXISTS idx_payments_scheduled_payments_env ON payments.scheduled_payments (env_id, next_run_at);
 SELECT payments.enable_rls('payments.scheduled_payments');
 
--- PA-8: Card order batches (manufacturing batch grouping).
+-- Card order batches (manufacturing batch grouping).
 CREATE TABLE IF NOT EXISTS payments.card_order_batches (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -823,7 +823,7 @@ CREATE TABLE IF NOT EXISTS payments.card_order_batches (
 );
 SELECT payments.enable_rls('payments.card_order_batches');
 
--- PA-12: Card product BIN account ranges (multi-range attach/detach).
+-- Card product BIN account ranges (multi-range attach/detach).
 CREATE TABLE IF NOT EXISTS payments.card_product_account_ranges (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -834,7 +834,7 @@ CREATE TABLE IF NOT EXISTS payments.card_product_account_ranges (
 );
 SELECT payments.enable_rls('payments.card_product_account_ranges');
 
--- Outbound transfers to a payee (BRD-12). One row per transfer the customer
+-- Outbound transfers to a payee. One row per transfer the customer
 -- asked for: the payer's account, the payee, the scheme chosen and the
 -- currency the amount is in - never an assumed one.
 CREATE TABLE IF NOT EXISTS payments.transfers (
@@ -861,7 +861,7 @@ CREATE INDEX IF NOT EXISTS idx_payments_transfers_env ON payments.transfers (env
 CREATE INDEX IF NOT EXISTS idx_payments_transfers_from ON payments.transfers (from_account_id);
 SELECT payments.enable_rls('payments.transfers');
 
--- PA-13: Sandbox simulation audit trail.
+-- Sandbox simulation audit trail.
 CREATE TABLE IF NOT EXISTS payments.sandbox_simulations (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -872,7 +872,7 @@ CREATE TABLE IF NOT EXISTS payments.sandbox_simulations (
 );
 SELECT payments.enable_rls('payments.sandbox_simulations');
 
--- PA-20: Payment-initiation apps (registered B8 apps driving instructions).
+-- Payment-initiation apps (registered B8 apps driving instructions).
 CREATE TABLE IF NOT EXISTS payments.initiation_apps (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -884,7 +884,7 @@ CREATE TABLE IF NOT EXISTS payments.initiation_apps (
 );
 SELECT payments.enable_rls('payments.initiation_apps');
 
--- PA-21: Rule ↔ payment-instrument attachments (rules scoped to cards/accounts).
+-- Rule ↔ payment-instrument attachments (rules scoped to cards/accounts).
 CREATE TABLE IF NOT EXISTS payments.rule_instruments (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -896,7 +896,7 @@ CREATE TABLE IF NOT EXISTS payments.rule_instruments (
 );
 SELECT payments.enable_rls('payments.rule_instruments');
 
--- PA-23: B8 On-Us routing (route instructions to another B8 member bank).
+-- B8 On-Us routing (route instructions to another B8 member bank).
 CREATE TABLE IF NOT EXISTS payments.on_us_routes (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     env_id  UUID NOT NULL,
@@ -909,7 +909,7 @@ CREATE TABLE IF NOT EXISTS payments.on_us_routes (
 );
 SELECT payments.enable_rls('payments.on_us_routes');
 
--- PA-9: Card Profile (chip behaviour / scheme approval: Mastercard CPV/CNS,
+-- Card Profile (chip behaviour / scheme approval: Mastercard CPV/CNS,
 -- Visa DPS). Column on cards + card products.
 -- NOTE: new platform - columns are added to the CREATE TABLE above in the
 -- canonical schema; re-run `make infra-up` / vertical init to recreate.
@@ -1015,7 +1015,7 @@ BEGIN
     END IF;
 END $$;
 
--- ── CAP-9: forwarding to an externally-operated core ──────────────────────
+-- ── forwarding to an externally-operated core ──────────────────────
 --
 -- Every forwarded movement is recorded, so an unreconciled forwarding (the
 -- core was unreachable, so the movement may or may not have landed) is
@@ -1152,7 +1152,7 @@ CREATE TABLE IF NOT EXISTS payments.card_authorisations (
     hold_released_at    TIMESTAMPTZ,
     -- Whether the credit engine has been told which hold reserved this
     -- approval. False marks a reference the reconciliation sweep must sync
-    -- (BRD-15): the approval stands on its hold, and the sweep tells the
+    -- the approval stands on its hold, and the sweep tells the
     -- engine through its idempotent `POST /v1/authorisations/{id}/hold`.
     hold_synced         BOOLEAN NOT NULL DEFAULT true,
     -- The draw behind a captured authorization: NULL (no draw), 'owed'

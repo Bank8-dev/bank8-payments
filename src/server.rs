@@ -47,7 +47,7 @@ pub async fn build_state(
     // the identity; the registry map authorizes the flow scopes
     // (registration.rs::M2M_GRANTS). Non-fatal - those calls degrade to
     // the documented dev-plain client until the next boot.
-    // CAP-9: forwarding transport for an externally-operated core. Its own
+    // forwarding transport for an externally-operated core. Its own
     // workload so a core integration can be revoked independently.
     match build_workload_http(&config.sentin8_auth_issuer, "payments-core-forward").await {
         Ok(http) => config.core_forward_http = Some(http),
@@ -634,7 +634,7 @@ pub fn routes(
                 .delete(crate::pay_api::delete_payee),
         )
         .route("/v1/payees/search", post(crate::pay_api::search_payees))
-        // Outbound transfers to a payee, with a scheme choice (BRD-12,
+        // Outbound transfers to a payee, with a scheme choice (
         // DESIGN.md "Transfers to a payee").
         .route(
             "/v1/transfers",
@@ -808,7 +808,7 @@ pub fn routes(
             "/v1/cards/card-tokens/{id}",
             get(crate::pay_api::get_card_token).put(crate::pay_api::update_card_token),
         )
-        // BRD-11: offer a card to a device wallet and record the token
+        // offer a card to a device wallet and record the token
         // against the card (DESIGN.md "Device wallet provisioning").
         .route(
             "/v1/cards/{id}/wallet-tokens",

@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! TST-10: PSP state machines and idempotency.
+//! PSP state machines and idempotency.
 //!
 //! These are the highest-risk untested logic in the largest service: a payment
 //! instruction's lifecycle, an integration version's publish state, and the

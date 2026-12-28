@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! Outbound transfers to a payee (BRD-12, DESIGN.md "Transfers to a payee").
+//! Outbound transfers to a payee (DESIGN.md "Transfers to a payee").
 //!
 //! The pure half: the scheme vocabulary an outbound transfer may choose, the
 //! amount and currency rules, and the ledger instruction the transfer becomes.

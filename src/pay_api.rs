@@ -3176,7 +3176,7 @@ pub async fn update_card_token(
     }
     let mut conn = state.pool.begin().await.map_err(err_db)?;
     set_tenant_context(&mut *conn, a.env_id()).await;
-    // The token lifecycle is forward-only (SIM-3): a deleted token is never
+    // The token lifecycle is forward-only a deleted token is never
     // reinstated, and a request for the state the token is already in is not
     // a transition. The current state is read under a row lock so two
     // concurrent requests cannot both pass the guard.
@@ -3248,7 +3248,7 @@ pub async fn update_card_token(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateCardTokenRequest {
-    /// `active`, `suspended` or `deleted` (EMV token lifecycle, SIM-3)
+    /// `active`, `suspended` or `deleted` (EMV token lifecycle)
     #[serde(default)]
     pub status: Option<String>,
 }
@@ -6197,12 +6197,12 @@ mod pay_api_tests {
     }
 }
 
-// ── The device wallet token simulator (SIM-3) ───────────────────────────────
+// ── The device wallet token simulator ───────────────────────────────
 
 
 
 
-// ── Device wallet provisioning (BRD-11) ─────────────────────────────────────
+// ── Device wallet provisioning ─────────────────────────────────────
 
 /// Ask the configured token service provider (the Simul8:Cards simulator)
 /// for a wallet token reference.
@@ -6314,7 +6314,7 @@ pub struct WalletTokenResponse {
 }
 
 /// `POST /v1/cards/{id}/wallet-tokens` - offer a card to a device wallet and
-/// record the token against the card (BRD-11).
+/// record the token against the card.
 ///
 /// The card must be the caller's own and active: a frozen, cancelled or
 /// unknown card is refused. The token is recorded in `payments.card_tokens`
@@ -6473,12 +6473,12 @@ pub async fn provision_wallet_token(
     }))
 }
 
-// ── The outbound scheme simulator (SIM-6) ────────────────────────────────────
+// ── The outbound scheme simulator ────────────────────────────────────
 
 
 
 
-// ── The ISO 20022 card transaction simulator (SIM-2) ─────────────────────────
+// ── The ISO 20022 card transaction simulator ─────────────────────────
 
 
 

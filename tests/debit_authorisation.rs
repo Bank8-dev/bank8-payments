@@ -221,7 +221,7 @@ fn run_debit_branch_src() -> String {
 
 #[test]
 fn a_debit_purchase_must_name_the_cards_own_account() {
-    // A debit card is issued bound to the customer's account (BRD-22): the
+    // A debit card is issued bound to the customer's account the
     // purchase debits the card's own account, and a request naming a
     // different account is refused, never redirected to someone else's money.
     let body = run_debit_branch_src();

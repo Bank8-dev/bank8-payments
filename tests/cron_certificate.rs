@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! The cron proxy-back credential (TST-8, DESIGN.md "Schedules and the
+//! The cron proxy-back credential (DESIGN.md "Schedules and the
 //! maintenance sweep").
 //!
 //! Sentin8:Cron fires the internal schedule route with its workload
@@ -97,7 +97,7 @@ fn the_workload_registry_is_boot_loaded_on_the_service_state() {
 
 #[test]
 fn a_workload_caller_is_not_a_customer_holder() {
-    // TST-8: the ledger's `is_holder` rule (`!holder:view-all`) classified a
+    // the ledger's `is_holder` rule (`!holder:view-all`) classified a
     // map-resolved workload certificate as a customer holder, and a holder
     // with no acting user id answered not-found on every service read. A
     // workload (m2m) caller is never a customer holder.
@@ -126,7 +126,7 @@ fn a_workload_caller_is_not_a_customer_holder() {
 
 #[test]
 fn every_payments_handler_route_accepts_the_workload_certificate() {
-    // TST-8: every route the service caller reaches uses the dual `verify`,
+    // every route the service caller reaches uses the dual `verify`,
     // never a bearer-only check. The switch posts with a workload certificate
     // and no bearer token.
     let mut offenders = Vec::new();
@@ -154,7 +154,7 @@ fn every_payments_handler_route_accepts_the_workload_certificate() {
 
 #[test]
 fn the_operator_card_book_lists_authorisations_with_their_certificate() {
-    // BRD-14: the operator view of the card book lists authorizations,
+    // the operator view of the card book lists authorizations,
     // decisions and captures with the certificate each decision read.
     let data = src("src/admin_data.rs");
     let start = data
@@ -201,7 +201,7 @@ fn the_operator_card_book_lists_authorisations_with_their_certificate() {
 
 #[test]
 fn the_customer_notices_hook_into_the_decision_and_the_capture() {
-    // BRD-13: the customer is told about each decision and each capture, in
+    // the customer is told about each decision and each capture, in
     // plain words, through the messages page they already have.
     let text = src("src/handlers/authorisations.rs");
     let authorise = text
@@ -303,7 +303,7 @@ fn the_notice_recipient_is_resolved_through_the_declared_cross_schema_grant() {
 
 #[test]
 fn the_card_token_lifecycle_is_the_token_simulators_forward_only_rule() {
-    // SIM-3: the token lifecycle the specification defines is the one the
+    // the token lifecycle the specification defines is the one the
     // card-token route enforces. The route used to write a `status` column
     // that does not exist (the column is `token_status`), so no token could
     // ever move.
@@ -356,7 +356,7 @@ fn the_card_token_lifecycle_is_the_token_simulators_forward_only_rule() {
 
 #[test]
 fn a_card_can_be_offered_to_a_device_wallet_and_the_token_recorded() {
-    // BRD-11: the provisioning route binds the card to the caller, refuses a
+    // the provisioning route binds the card to the caller, refuses a
     // card that is not active, records the token against the card and points
     // the card at it. The number is never returned.
     let api = src("src/pay_api.rs");
@@ -413,7 +413,7 @@ fn a_card_can_be_offered_to_a_device_wallet_and_the_token_recorded() {
 
 #[test]
 fn an_outbound_transfer_names_its_scheme_and_its_currency() {
-    // BRD-12: a transfer to a payee chooses the scheme it rides and names the
+    // a transfer to a payee chooses the scheme it rides and names the
     // currency it is in; nothing defaults the currency.
     let api = src("src/transfers.rs");
     assert!(
@@ -480,7 +480,7 @@ fn an_outbound_transfer_names_its_scheme_and_its_currency() {
 
 #[test]
 fn the_outbound_scheme_simulator_lives_in_the_extension() {
-    // SIM-6 (migrated to Simul8:Payments): the receiving scheme is an outside
+    // (migrated to Simul8:Payments): the receiving scheme is an outside
     // party. The bank's own service no longer carries the scheme simulator; an
     // environment that adopted it points a payments integration at it.
     let sim = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
@@ -499,7 +499,7 @@ fn the_outbound_scheme_simulator_lives_in_the_extension() {
 
 #[test]
 fn the_iso20022_card_transaction_simulator_lives_in_the_extension() {
-    // SIM-2 (migrated to Simul8:Cards): the ISO 20022 caaa card flow is an
+    // (migrated to Simul8:Cards): the ISO 20022 caaa card flow is an
     // outside party. The in-service simulator module is removed.
     let sim = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
         .join("src/card_transaction_simulator.rs");

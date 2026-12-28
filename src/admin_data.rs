@@ -266,7 +266,7 @@ pub async fn list_payments_admin(
     Ok(Json(AdminDataRows::Items { items }))
 }
 
-/// One card-book row (BRD-14): an authorization with its decision, certificate
+/// One card-book row an authorization with its decision, certificate
 /// and capture.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AdminCardBookRow {
@@ -305,7 +305,7 @@ pub struct AdminCardBookRow {
     security(),
     tag = "payments-admin",
 )]
-/// `GET /v1/admin/card-book` - the operator view of the card book (BRD-14).
+/// `GET /v1/admin/card-book` - the operator view of the card book.
 ///
 /// Each row is an authorization with the decision it read, the certificate
 /// that decision enforced, the hold that reserved it and the capture that

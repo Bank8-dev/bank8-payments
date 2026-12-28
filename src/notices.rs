@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! Customer notices (BRD-13, DESIGN.md "Customer notices").
+//! Customer notices (DESIGN.md "Customer notices").
 //!
 //! The customer is told, in plain words, about each decision and each
 //! capture, through the messages page they already have: a Sentin8:Post

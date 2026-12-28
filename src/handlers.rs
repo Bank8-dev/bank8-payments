@@ -9,7 +9,7 @@
 /// The authorization switch's handlers (DESIGN.md "The authorization
 /// switch") - a cluster of its own beside the flat handler list.
 pub mod authorisations;
-/// Outbound transfers to a payee (BRD-12, DESIGN.md "Transfers to a payee").
+/// Outbound transfers to a payee (DESIGN.md "Transfers to a payee").
 pub mod transfers;
 
 use std::sync::Arc;
@@ -199,7 +199,7 @@ async fn resolve_caller_customer_id(
     }
     let user_id = auth.claims.sentin8_auth_user_uuid()?;
     // Cross-service read, schema-qualified: the declared cross_schema_grant
-    // gives bank8_payments_service SELECT on ledger.customers (SCHEMA-1 -
+    // gives bank8_payments_service SELECT on ledger.customers (-
     // schema-per-service, unprefixed table names). Never unqualified: with
     // search_path `{leaf}, public` an unqualified customers would not resolve.
     sqlx::query_scalar("SELECT id FROM ledger.customers WHERE sentin8_auth_user_id = $1 LIMIT 1")
@@ -7222,7 +7222,7 @@ mod tests {
     }
 }
 
-// ── CAP-7: legacy core interop routing decision ───────────────────────────
+// ── legacy core interop routing decision ───────────────────────────
 
 /// Where a movement should be executed.
 #[derive(Debug, Serialize, ToSchema)]
@@ -7320,7 +7320,7 @@ pub async fn core_routing(
     }))
 }
 
-// ── CAP-9: forward a movement to an externally-operated core ──────────────
+// ── forward a movement to an externally-operated core ──────────────
 
 /// A movement to forward to the core that owns the book.
 #[derive(Debug, Deserialize, ToSchema)]

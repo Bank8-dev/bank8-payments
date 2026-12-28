@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Bank8:Payments
 // SPDX-License-Identifier: Apache-2.0
 
-//! The authorization path's two hard guarantees (TST-1, DESIGN.md
+//! The authorization path's two hard guarantees (DESIGN.md
 //! "The authorization switch").
 //!
 //! The switch writes one row per (env, network reference) and the unique key
