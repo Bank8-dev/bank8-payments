@@ -175,13 +175,18 @@ pub struct PaymentsConfig {
     pub sentin8_stat_property_id: uuid::Uuid,
     /// Story - feature gates.
     pub features: FeatureGates,
-    /// Certificate-presenting transport for the `payments-worker-flow`
+    /// Certificate-presenting Flow client for the `payments-worker-flow`
     /// workload (CERTFREE-4V - no M2M token exists): request-time Flow
     /// calls (instruction logic delegation, repair, file debatch) ride
     /// it - Flow's TLS layer authenticates the handshake and the
     /// registry map authorizes the flow scopes. `None` until boot mints
     /// it (callers degrade to the documented dev-plain client).
-    pub flow_http: Option<reqwest::Client>,
+    ///
+    /// The client is built from the workload identity paths, not from a
+    /// shared `sentin8-middleware` transport: the Flow SDK pins its own
+    /// platform SDK generation, so a transport value cannot cross
+    /// between them.
+    pub flow_client: Option<sentin8_flow_sdk::client::FlowClient>,
     /// Shared Auth client - constructed once so the discovery and JWKS
     /// caches are reused across every request (5-minute TTL each).
     /// Cloning is cheap (the caches live behind an `Arc`).
@@ -248,7 +253,7 @@ impl PaymentsConfig {
                     uuid::Uuid::parse_str("a0000000-0000-0000-0000-000000000003").unwrap()
                 }),
             features: FeatureGates::from_env(),
-            flow_http: None,
+            flow_client: None,
             simul8_cards_url: env::var("BANK8_PAYMENTS_SIMUL8_CARDS_URL")
                 .unwrap_or_default()
                 .trim_end_matches('/')
@@ -262,11 +267,17 @@ impl PaymentsConfig {
         }
     }
 
-    /// The request-time Flow transport (CERTFREE-4V): the
+    /// The request-time Flow client (CERTFREE-4V): the
     /// `payments-worker-flow` workload certificate presents in the TLS
-    /// handshake. `None` until `server::build_state` mints it.
-    pub fn flow_http(&self) -> Option<&reqwest::Client> {
-        self.flow_http.as_ref()
+    /// handshake. `None` until `server::build_state` mints it; callers
+    /// then degrade to the documented dev-plain client.
+    pub fn flow_client(&self) -> sentin8_flow_sdk::client::FlowClient {
+        match &self.flow_client {
+            Some(c) => c.clone(),
+            None => {
+                sentin8_flow_sdk::client::FlowClient::new_dev_plain(self.sentin8_flow_url.clone())
+            }
+        }
     }
 }
 impl std::fmt::Debug for PaymentsConfig {

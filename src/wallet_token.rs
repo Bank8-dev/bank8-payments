@@ -109,24 +109,51 @@ mod tests {
 
     #[test]
     fn a_deleted_token_is_never_reinstated() {
-        assert!(!transition_is_legal(TokenState::Deleted, TokenTransition::Resume));
-        assert!(!transition_is_legal(TokenState::Deleted, TokenTransition::Suspend));
-        assert!(!transition_is_legal(TokenState::Deleted, TokenTransition::Delete));
+        assert!(!transition_is_legal(
+            TokenState::Deleted,
+            TokenTransition::Resume
+        ));
+        assert!(!transition_is_legal(
+            TokenState::Deleted,
+            TokenTransition::Suspend
+        ));
+        assert!(!transition_is_legal(
+            TokenState::Deleted,
+            TokenTransition::Delete
+        ));
     }
 
     #[test]
     fn the_lifecycle_is_forward_only() {
-        assert!(transition_is_legal(TokenState::Active, TokenTransition::Suspend));
-        assert!(transition_is_legal(TokenState::Suspended, TokenTransition::Resume));
-        assert!(transition_is_legal(TokenState::Active, TokenTransition::Delete));
-        assert!(!transition_is_legal(TokenState::Active, TokenTransition::Resume));
-        assert!(!transition_is_legal(TokenState::Suspended, TokenTransition::Suspend));
+        assert!(transition_is_legal(
+            TokenState::Active,
+            TokenTransition::Suspend
+        ));
+        assert!(transition_is_legal(
+            TokenState::Suspended,
+            TokenTransition::Resume
+        ));
+        assert!(transition_is_legal(
+            TokenState::Active,
+            TokenTransition::Delete
+        ));
+        assert!(!transition_is_legal(
+            TokenState::Active,
+            TokenTransition::Resume
+        ));
+        assert!(!transition_is_legal(
+            TokenState::Suspended,
+            TokenTransition::Suspend
+        ));
     }
 
     #[test]
     fn the_par_is_stable_per_card() {
         let card = uuid::Uuid::nil();
-        assert_eq!(payment_account_reference(card), payment_account_reference(card));
+        assert_eq!(
+            payment_account_reference(card),
+            payment_account_reference(card)
+        );
         assert!(DEVICE_TYPES.contains(&"phone"));
     }
 }

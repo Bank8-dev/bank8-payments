@@ -48,7 +48,6 @@ const M2M_GRANTS: &[M2mGrant] = &[
         workload: "bank8-payments-simul8",
         scopes: &["simul8:cards:simulator:write"],
     },
-
     M2mGrant {
         workload: "bank8:payments",
         scopes: &[

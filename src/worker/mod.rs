@@ -49,31 +49,6 @@ impl WorkerLoopConfig {
     }
 }
 
-/// Build a cert-presenting HTTP transport for `workload` (CERTFREE-4V,
-/// auth DESIGN §4.3f): mint-or-load the Acme-issued pair and wrap it in
-/// a reqwest client. The receiving service's TLS layer authenticates the
-/// handshake and the enroll-published registry map authorizes the
-/// scopes - no bearer token exists on this path.
-///
-/// # Errors
-/// Returns the certificate-ensure or transport-build failure (the
-/// caller logs and degrades).
-async fn build_workload_http(auth_issuer: &str, workload: &str) -> anyhow::Result<reqwest::Client> {
-    let cert = sentin8::auth::m2m::ensure_workload_certificate(
-        auth_issuer,
-        workload,
-        &sentin8::auth::m2m::platform_ca_path(),
-    )
-    .await?;
-    let mtls = sentin8::middleware::mtls::MtlsConfig::new(
-        &cert.ca_cert_path,
-        &cert.cert_path,
-        &cert.key_path,
-    );
-    sentin8::middleware::mtls::build_mtls_client(&mtls)
-        .map_err(|e| anyhow::anyhow!("workload '{workload}' transport: {e}"))
-}
-
 /// Spawn the embedded re-drive worker (design §2 - the merged-in
 /// payments-worker loop). Called once from `server::build_state`; the SSE
 /// consume task runs until process shutdown and shares the service's
@@ -104,14 +79,14 @@ pub async fn spawn(pool: sqlx::PgPool, config: &crate::config::PaymentsConfig) {
     // mint failure falls back to the documented dev-plain client (Flow
     // rejects it loudly at the authorization gate - fail-closed, no
     // token fallback exists).
-    let flow = match build_workload_http(&config.sentin8_auth_issuer, "payments-worker-flow").await
-    {
-        Ok(http) => sentin8_flow_sdk::client::FlowClient::from_transport(
-            config.sentin8_flow_url.clone(),
-            sentin8::middleware::http_client::Sentin8HttpClient::from_client(http),
-        ),
-        Err(e) => {
-            tracing::warn!(error = %e, "payments-worker: Flow transport unavailable - Flow re-drive degraded (no fallback identity exists)");
+    //
+    // Built from the workload identity paths, not from a shared
+    // `sentin8-middleware` transport: the Flow SDK pins its own platform
+    // SDK generation, so a transport value cannot cross between them.
+    let flow = match config.flow_client.clone() {
+        Some(c) => c,
+        None => {
+            tracing::warn!("payments-worker: Flow client unavailable - Flow re-drive degraded (no fallback identity exists)");
             sentin8_flow_sdk::client::FlowClient::new_dev_plain(config.sentin8_flow_url.clone())
         }
     };

@@ -3924,8 +3924,6 @@ pub struct SandboxSimulateRequest {
 
 // ── The ISO 8583 authorization simulator ───────────────────────────────────
 
-
-
 /// `POST /v1/sandbox/instructions/{id}:resume` - fast-forward a stuck
 /// instruction through its state machine.
 #[utoipa::path(
@@ -6148,8 +6146,6 @@ mod pay_api_tests {
         );
     }
 
-
-
     /// default_expiry_batch: the Cron proxy-back batch cap.
     #[test]
     fn expiry_batch_default() {
@@ -6199,9 +6195,6 @@ mod pay_api_tests {
 
 // ── The device wallet token simulator ───────────────────────────────
 
-
-
-
 // ── Device wallet provisioning ─────────────────────────────────────
 
 /// Ask the configured token service provider (the Simul8:Cards simulator)
@@ -6248,10 +6241,12 @@ async fn request_token_from_provider(
     );
     match tokio::time::timeout(std::time::Duration::from_secs(3), req.send()).await {
         Ok(Ok(resp)) if resp.status().is_success() => {
-            let v: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("invalid token provider answer: {e}")))?;
+            let v: serde_json::Value = resp.json().await.map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("invalid token provider answer: {e}"),
+                )
+            })?;
             v.get("token_reference")
                 .and_then(|r| r.as_str())
                 .map(str::to_string)
@@ -6259,7 +6254,9 @@ async fn request_token_from_provider(
                     StatusCode::BAD_GATEWAY,
                     format!(
                         "the token service provider refused: {}",
-                        v.get("refusal").and_then(|r| r.as_str()).unwrap_or("no reference")
+                        v.get("refusal")
+                            .and_then(|r| r.as_str())
+                            .unwrap_or("no reference")
                     ),
                 ))
         }
@@ -6277,7 +6274,6 @@ async fn request_token_from_provider(
         )),
     }
 }
-
 
 /// Offer a card to a device wallet: the body of
 /// `POST /v1/cards/{id}/wallet-tokens`.
@@ -6475,11 +6471,4 @@ pub async fn provision_wallet_token(
 
 // ── The outbound scheme simulator ────────────────────────────────────
 
-
-
-
 // ── The ISO 20022 card transaction simulator ─────────────────────────
-
-
-
-

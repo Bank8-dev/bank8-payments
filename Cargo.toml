@@ -23,9 +23,9 @@ path = "src/lib.rs"
 [dependencies]
 # Platform SDK pin (RS 2.3) - the only cross-repo dependency; carries the
 # entire shared library workspace behind the `sentin8` facade.
-sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.10" }
+sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.14" }
 # bank8 namespace facade pin - carries this vertical's contracts/clients.
-bank8 = { git = "https://github.com/Bank8-dev/bank8-sdk", tag = "bank8-v1.0.1" }
+bank8 = { git = "https://github.com/Bank8-dev/bank8-sdk", tag = "bank8-v1.0.2" }
 
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }
@@ -68,4 +68,4 @@ sentin8-secrets-sdk = { git = "https://github.com/Sentin8/sentin8-secrets", tag 
 # Pinned by tag like every other shared SDK, NOT by path: CI checks out one
 # repository, so a path dependency into a sibling directory cannot resolve and
 # the build gate fails before a single test runs.
-bank8-policy-harness = { git = "https://github.com/Bank8-dev/bank8-policy-harness", tag = "harness-v1.0.3" }
+bank8-policy-harness = { git = "https://github.com/Bank8-dev/bank8-policy-harness", tag = "harness-v1.0.4" }

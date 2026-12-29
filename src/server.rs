@@ -55,10 +55,30 @@ pub async fn build_state(
             tracing::warn!(error = %e, "payments-core-forward transport unavailable - forwarding to an external core will fail closed")
         }
     }
-    match build_workload_http(&config.sentin8_auth_issuer, "payments-worker-flow").await {
-        Ok(http) => config.flow_http = Some(http),
+    // Request-time Flow client (CERTFREE-4V): the `payments-worker-flow`
+    // workload certificate presents in the TLS handshake. Built from the
+    // identity paths - the Flow SDK pins its own platform SDK generation,
+    // so a `sentin8-middleware` transport cannot cross between them.
+    match sentin8::auth::m2m::ensure_workload_certificate(
+        &config.sentin8_auth_issuer,
+        "payments-worker-flow",
+        &sentin8::auth::m2m::platform_ca_path(),
+    )
+    .await
+    {
+        Ok(cert) => match sentin8_flow_sdk::client::FlowClient::with_workload_identity(
+            &config.sentin8_flow_url,
+            &cert.ca_cert_path,
+            &cert.cert_path,
+            &cert.key_path,
+        ) {
+            Ok(c) => config.flow_client = Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "payments-worker-flow client unavailable - request-time Flow calls degraded")
+            }
+        },
         Err(e) => {
-            tracing::warn!(error = %e, "payments-worker-flow transport unavailable - request-time Flow calls degraded")
+            tracing::warn!(error = %e, "payments-worker-flow certificate unavailable - request-time Flow calls degraded")
         }
     }
     // CERTFREE-8V: the ledger posting proxy transport - the

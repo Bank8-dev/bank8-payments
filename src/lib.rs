@@ -63,5 +63,5 @@ pub mod templates;
 pub mod tips_flows;
 pub mod transfers;
 pub mod visa_dps;
-pub mod worker;
 pub mod wallet_token;
+pub mod worker;

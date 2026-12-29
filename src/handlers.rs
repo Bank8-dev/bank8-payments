@@ -448,15 +448,7 @@ pub async fn create_instruction(
 
     // Delegate to Flow if inline logic provided.
     if let Some(logic) = req.logic {
-        let client = match state.config.flow_http() {
-            Some(http) => sentin8_flow_sdk::client::FlowClient::from_transport(
-                &state.config.sentin8_flow_url,
-                sentin8::middleware::http_client::Sentin8HttpClient::from_client(http.clone()),
-            ),
-            None => sentin8_flow_sdk::client::FlowClient::new_dev_plain(
-                state.config.sentin8_flow_url.clone(),
-            ),
-        };
+        let client = state.config.flow_client();
         let callback = sentin8_flow_sdk::client::CallbackConfig {
             base_url: format!("http://localhost:{}", state.config.port),
             auth_token: state.config.sentin8_flow_token.clone(),
@@ -3483,15 +3475,7 @@ pub async fn repair_instruction(
         .ok()
         .flatten()
     {
-        let client = match state.config.flow_http() {
-            Some(http) => sentin8_flow_sdk::client::FlowClient::from_transport(
-                &state.config.sentin8_flow_url,
-                sentin8::middleware::http_client::Sentin8HttpClient::from_client(http.clone()),
-            ),
-            None => sentin8_flow_sdk::client::FlowClient::new_dev_plain(
-                state.config.sentin8_flow_url.clone(),
-            ),
-        };
+        let client = state.config.flow_client();
         match client
             .repair_workflow(&corr, req.rewind_to, Some(&new_input))
             .await

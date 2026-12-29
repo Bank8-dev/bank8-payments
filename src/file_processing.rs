@@ -128,15 +128,7 @@ pub async fn process_inbound_file(
     // CERTFREE-4V: the call rides the `payments-worker-flow` workload
     // certificate (Flow's TLS layer authenticates the handshake); a
     // missing transport degrades to the documented dev-plain client.
-    let client = match config.flow_http() {
-        Some(http) => sentin8_flow_sdk::client::FlowClient::from_transport(
-            &config.sentin8_flow_url,
-            sentin8::middleware::http_client::Sentin8HttpClient::from_client(http.clone()),
-        ),
-        None => {
-            sentin8_flow_sdk::client::FlowClient::new_dev_plain(config.sentin8_flow_url.clone())
-        }
-    };
+    let client = config.flow_client();
     let workflow_req = sentin8_flow_sdk::client::CreateWorkflowRequest {
         domain: "payments".into(),
         logic: sentin8_flow_sdk::client::LogicVersion {

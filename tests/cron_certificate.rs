@@ -337,9 +337,7 @@ fn the_card_token_lifecycle_is_the_token_simulators_forward_only_rule() {
         "the read returns the token's real lifecycle column"
     );
     // The simulator's transition table is what the spec says it is.
-    use bank8_payments_server::wallet_token::{
-        transition_is_legal, TokenState, TokenTransition,
-    };
+    use bank8_payments_server::wallet_token::{transition_is_legal, TokenState, TokenTransition};
     assert!(!transition_is_legal(
         TokenState::Deleted,
         TokenTransition::Resume
@@ -496,7 +494,6 @@ fn the_outbound_scheme_simulator_lives_in_the_extension() {
     );
 }
 
-
 #[test]
 fn the_iso20022_card_transaction_simulator_lives_in_the_extension() {
     // (migrated to Simul8:Cards): the ISO 20022 caaa card flow is an
@@ -508,7 +505,6 @@ fn the_iso20022_card_transaction_simulator_lives_in_the_extension() {
         "the in-service card transaction simulator has been removed; Simul8:Cards owns it"
     );
 }
-
 
 #[test]
 fn the_admin_data_plane_reads_the_operators_environment_in_a_transaction() {

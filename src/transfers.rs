@@ -158,7 +158,6 @@ pub fn batch_id_for(transfer_id: uuid::Uuid) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::str::FromStr as _;
 
     #[test]
     fn each_scheme_parses_and_round_trips() {
