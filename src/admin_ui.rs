@@ -68,6 +68,9 @@ pub async fn get_admin_ui(
                 .expect("policy_page checked in guard")
                 .build()
         }
+        // ── Relations (ReBAC) + attributes (ABAC) - shared vertical pages ──
+        "relations" => bank8::sdui::relations_page(),
+        "attributes" => bank8::sdui::attributes_page(),
         _ => {
             return Err((
                 axum::http::StatusCode::NOT_FOUND,
