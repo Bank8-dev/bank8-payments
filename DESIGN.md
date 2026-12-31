@@ -516,6 +516,15 @@ same schema. Complete inventory by family:
 | Audit | `audit_events` (OCSF-shaped) |
 | Producer | `payments.outbox`, `payments.audit_journal` (same schema, FORCE-RLS) |
 
+**A table created after the role grant carries its own grant.** The service
+role's blanket `GRANT ... ON ALL TABLES IN SCHEMA payments` runs early in
+`sql/init.sql`, so a table declared later in the same file is outside it.
+`card_authorisations` is such a table, and without its explicit grant the
+authorization switch's write answers 500 `permission denied for table
+card_authorisations` while every other payments route works - the failure
+surfaces only on the authorization path. Every table added after the blanket
+grant block declares its own `GRANT` beside its `CREATE TABLE`.
+
 Core relationships:
 
 ```mermaid
@@ -785,10 +794,12 @@ flowchart TD
   service holds the NAME of its card key and resolves the value from the
   platform secret store at the moment of use, authenticated by its own
   workload identity. No repository artifact and no plain environment
-  setting carries the key. The first use in an environment creates it,
-  under a transaction advisory lock so that a key is created once: a
-  second creation would write a new version and leave every card already
-  encrypted unreadable. An unavailable key is a refusal, never a fallback.
+  setting carries the key. An operator creates the key, bound to the
+  payments workload as its only consumer: the workload grant holds
+  `sentin8:secrets:secret:read` and never the write, so the service
+  cannot create or rotate it. A first use that finds no key is a refusal
+  - a card number is stored without one and the twin that copies it is
+  refused - never a fallback to a locally generated key.
 - **One physical card has one digital twin.** A twin copies the physical
   card's encrypted number without decrypting it, and a partial unique
   index admits at most one twin per physical card.

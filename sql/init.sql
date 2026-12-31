@@ -1195,3 +1195,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_card_authorisations_capture
     ON payments.card_authorisations (env_id, capture_ref)
     WHERE capture_ref IS NOT NULL;
 SELECT payments.enable_rls('payments.card_authorisations');
+
+-- The service role reads and writes the authorization record. The blanket
+-- `GRANT ... ON ALL TABLES IN SCHEMA payments` runs earlier in this file, so a
+-- table created after it needs its own grant: without this the authorization
+-- switch answers 500 `permission denied for table card_authorisations`.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bank8_payments_service') THEN
+        GRANT SELECT, INSERT, UPDATE ON payments.card_authorisations TO bank8_payments_service;
+    END IF;
+END $$;
